@@ -1,0 +1,68 @@
+# ==============================================================================
+# Secrets, Credentials & Environment
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets.*
+credentials*.json
+
+# ==============================================================================
+# Python, Packaging & Test Artifacts
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.pytest_tmp/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+*.whl
+
+# ==============================================================================
+# Frontend (Bun / Node / Vite / TypeScript)
+# ==============================================================================
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# ==============================================================================
+# Runtime State & Databases
+# ==============================================================================
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+
+# ==============================================================================
+# Local Development Notes & OS/Editor Files
+# ==============================================================================
+notes.md
+NOTES.md
+TODO.md
+SCRATCH.md
+*.local.md
+scratch/
+tmp/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

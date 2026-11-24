@@ -1,0 +1,321 @@
+"""FastAPI application for PR Proctor mission control API and static SPA frontend."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from pr_proctor import __version__
+from pr_proctor.db import ProctorStore
+from pr_proctor.github_bridge import (
+    approve_pr_on_github,
+    merge_pr_on_github,
+    post_pr_review,
+    resolve_posting_mode,
+)
+from pr_proctor.logging_bus import clear_logs, get_logger, get_logs, set_verbose, setup_logging
+from pr_proctor.models import EndpointConfig, PRStatus, RepoConfig, utc_now_iso
+from pr_proctor.prism_bridge import sync_prism_config
+from pr_proctor.worker import ProctorWorker
+
+log = get_logger("api")
+WEB_DIST_DIR = Path(__file__).resolve().parent / "web_dist"
+
+
+class TogglePayload(BaseModel):
+    enabled: bool | None = None
+    auto_yield: bool | None = None
+    idle_cooldown_s: int | None = None
+
+
+class SandboxRunPayload(BaseModel):
+    command: str = ""
+
+
+class MergePayload(BaseModel):
+    method: str = "squash"
+
+
+def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> FastAPI:
+    setup_logging(verbose=True)
+    db = store or ProctorStore()
+    worker = ProctorWorker(db)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_worker:
+            worker.start()
+        try:
+            yield
+        finally:
+            if start_worker:
+                worker.stop()
+
+    app = FastAPI(title="PR Proctor", version=__version__, lifespan=lifespan)
+    app.state.store = db
+    app.state.worker = worker
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # --- Health & Mission Control Overview ---
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "app": "pr-proctor", "version": __version__}
+
+    @app.get("/api/overview")
+    def overview() -> dict[str, Any]:
+        return worker.get_overview().model_dump()
+
+    # --- Settings & Master ON/OFF ---
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return db.get_settings().model_dump()
+
+    @app.put("/api/settings")
+    def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
+        updated = db.patch_settings(patch)
+        try:
+            sync_prism_config(updated)
+        except Exception as exc:
+            log.debug("prism.json sync note: %s", exc)
+        return updated.model_dump()
+
+    @app.post("/api/toggle")
+    def toggle_proctor(payload: TogglePayload) -> dict[str, Any]:
+        patch = {k: v for k, v in payload.model_dump().items() if v is not None}
+        updated = db.patch_settings(patch)
+        if "enabled" in patch:
+            log.info("Master switch toggled -> %s", "ON" if updated.enabled else "OFF (backlogging)")
+        if "auto_yield" in patch:
+            log.info("Smart Auto-Yield toggled -> %s", "ON" if updated.auto_yield else "OFF")
+        return worker.get_overview().model_dump()
+
+    # --- Multi-Endpoint LLM Registry ---
+
+    @app.get("/api/endpoints")
+    def list_endpoints() -> list[dict[str, Any]]:
+        return [ep.model_dump() for ep in db.list_endpoints()]
+
+    @app.post("/api/endpoints")
+    def create_or_update_endpoint(ep: EndpointConfig) -> dict[str, Any]:
+        saved = db.upsert_endpoint(ep)
+        tel = worker.probe_single_endpoint(saved.id)
+        return {"endpoint": saved.model_dump(), "telemetry": tel.model_dump() if tel else None}
+
+    @app.delete("/api/endpoints/{endpoint_id}")
+    def delete_endpoint(endpoint_id: str) -> dict[str, Any]:
+        if not db.delete_endpoint(endpoint_id):
+            raise HTTPException(status_code=404, detail="Endpoint not found")
+        return {"deleted": endpoint_id}
+
+    @app.post("/api/endpoints/probe")
+    def probe_all_endpoints() -> list[dict[str, Any]]:
+        return [t.model_dump() for t in worker.refresh_telemetry_now()]
+
+    @app.post("/api/endpoints/{endpoint_id}/probe")
+    def probe_one_endpoint(endpoint_id: str) -> dict[str, Any]:
+        tel = worker.probe_single_endpoint(endpoint_id)
+        if not tel:
+            raise HTTPException(status_code=404, detail="Endpoint not found")
+        return tel.model_dump()
+
+    # --- GitHub Repositories & Autonomy Policies ---
+
+    @app.get("/api/repos")
+    def list_repos() -> list[dict[str, Any]]:
+        return [r.model_dump() for r in db.list_repos()]
+
+    @app.post("/api/repos/discover")
+    def discover_repos_endpoint() -> list[dict[str, Any]]:
+        repos = worker.discover_github_repos()
+        return [r.model_dump() for r in repos]
+
+    @app.put("/api/repos/{owner}/{name}")
+    def update_repo(owner: str, name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        full = f"{owner}/{name}"
+        existing = db.get_repo(full)
+        if existing is None:
+            existing = RepoConfig(full_name=full, owner=owner, name=name)
+        data = existing.model_dump()
+        for k, v in patch.items():
+            if k in data and k not in ("full_name", "owner", "name"):
+                data[k] = v
+        updated = db.upsert_repo(RepoConfig.model_validate(data))
+        return updated.model_dump()
+
+    @app.post("/api/repos/poll")
+    def poll_repos_now() -> dict[str, Any]:
+        seen = worker.poll_watched_repos_now()
+        return {"ok": True, "seen_open_prs": seen, "counts": db.counts_by_status()}
+
+    # --- Pull Requests Backlog & Actions ---
+
+    @app.get("/api/prs")
+    def list_prs(
+        repo: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        return [p.model_dump() for p in db.list_prs(repo_full_name=repo, status=status)]
+
+    @app.get("/api/prs/{owner}/{name}/{number}")
+    def get_pr_detail(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        return pr.model_dump()
+
+    @app.post("/api/prs/{owner}/{name}/{number}/queue")
+    def queue_pr(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        pr.status = PRStatus.QUEUED
+        pr.queued_at = utc_now_iso()
+        pr.summary = "Queued manually"
+        return db.upsert_pr(pr).model_dump()
+
+    @app.post("/api/prs/{owner}/{name}/{number}/review-now")
+    def review_pr_now(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = worker.trigger_review_now(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        return pr.model_dump()
+
+    @app.post("/api/prs/{owner}/{name}/{number}/skip")
+    def skip_pr(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        pr.status = PRStatus.SKIPPED
+        pr.summary = "Skipped by operator"
+        return db.upsert_pr(pr).model_dump()
+
+    @app.post("/api/prs/{owner}/{name}/{number}/post")
+    def post_pr_review_now(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        settings = db.get_settings()
+        repo = db.get_repo(pr.repo_full_name)
+        mode = resolve_posting_mode(settings.posting_mode, repo)
+        ok, msg = post_pr_review(
+            pr.repo_full_name,
+            pr.number,
+            pr.verdict or "COMMENT",
+            pr.report_markdown,
+            mode,
+            allow_approve=False,
+        )
+        if ok:
+            pr.github_posted = True
+            pr.github_posted_as = mode.value
+            db.upsert_pr(pr)
+        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+
+    @app.post("/api/prs/{owner}/{name}/{number}/approve")
+    def approve_pr_now(owner: str, name: str, number: int) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        settings = db.get_settings()
+        repo = db.get_repo(pr.repo_full_name)
+        mode = resolve_posting_mode(settings.posting_mode, repo)
+        ok, msg = approve_pr_on_github(pr.repo_full_name, pr.number, pr.report_markdown or "Approved via PR Proctor", mode)
+        if ok:
+            pr.github_posted = True
+            pr.github_posted_as = mode.value
+            pr.github_approved = True
+            db.upsert_pr(pr)
+        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+
+    @app.post("/api/prs/{owner}/{name}/{number}/merge")
+    def merge_pr_now(owner: str, name: str, number: int, payload: MergePayload) -> dict[str, Any]:
+        pr = db.get_pr(f"{owner}/{name}#{number}")
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        ok, msg = merge_pr_on_github(pr.repo_full_name, pr.number, method=payload.method)
+        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+
+    @app.post("/api/prs/{owner}/{name}/{number}/sandbox")
+    def sandbox_pr_now(owner: str, name: str, number: int, payload: SandboxRunPayload) -> dict[str, Any]:
+        pr = worker.run_sandbox_for_pr(f"{owner}/{name}#{number}", command=payload.command)
+        if not pr:
+            raise HTTPException(status_code=404, detail="PR not found")
+        return pr.model_dump()
+
+    @app.post("/api/prs/cancel-active")
+    def cancel_active() -> dict[str, Any]:
+        cancelled = worker.cancel_active_review()
+        return {"cancelled": cancelled}
+
+    # --- SmolVM Sandbox Control ---
+
+    @app.get("/api/sandbox/status")
+    def sandbox_status() -> dict[str, Any]:
+        return worker.refresh_sandbox_status().model_dump()
+
+    @app.post("/api/sandbox/start")
+    def sandbox_start() -> dict[str, Any]:
+        return worker.start_sandbox().model_dump()
+
+    @app.post("/api/sandbox/stop")
+    def sandbox_stop() -> dict[str, Any]:
+        return worker.stop_sandbox().model_dump()
+
+    # --- GitHub Webhook Receiver (Future GitHub App Ready) ---
+
+    @app.post("/api/webhook/github")
+    async def github_webhook(
+        request: Request,
+        x_github_event: str = Header(default=""),
+    ) -> dict[str, Any]:
+        body = await request.json()
+        return worker.handle_webhook_event(x_github_event, body if isinstance(body, dict) else {})
+
+    # --- Logs ---
+
+    @app.get("/api/logs")
+    def logs_get(since_id: int = 0, level: str = "ALL", limit: int = 400) -> dict[str, Any]:
+        return get_logs(since_id=since_id, level=level, limit=limit)
+
+    @app.post("/api/logs/verbose")
+    def logs_verbose(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"verbose": set_verbose(bool(payload.get("verbose", True)))}
+
+    @app.post("/api/logs/clear")
+    def logs_clear() -> dict[str, Any]:
+        clear_logs()
+        return {"ok": True}
+
+    # --- Static Frontend SPA ---
+
+    if WEB_DIST_DIR.exists() and (WEB_DIST_DIR / "index.html").exists():
+        assets_dir = WEB_DIST_DIR / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                return JSONResponse({"detail": "Not found"}, status_code=404)
+            candidate = WEB_DIST_DIR / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(WEB_DIST_DIR / "index.html")
+
+    return app

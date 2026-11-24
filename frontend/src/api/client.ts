@@ -1,0 +1,95 @@
+import type {
+  ControlOverview,
+  EndpointConfig,
+  EndpointTelemetry,
+  LogEntry,
+  PRItem,
+  ProctorSettings,
+  RepoConfig,
+  SandboxStatus,
+} from '../types'
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  })
+  if (!res.ok) {
+    const txt = await res.text()
+    throw new Error(txt || `HTTP ${res.status}`)
+  }
+  return res.json() as Promise<T>
+}
+
+export function splitPrPath(pr: PRItem): string {
+  const [owner, name] = pr.repo_full_name.split('/')
+  return `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/${pr.number}`
+}
+
+export const api = {
+  overview: () => req<ControlOverview>('/api/overview'),
+  getSettings: () => req<ProctorSettings>('/api/settings'),
+  updateSettings: (patch: Partial<ProctorSettings>) =>
+    req<ProctorSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+  toggle: (payload: { enabled?: boolean; auto_yield?: boolean; idle_cooldown_s?: number }) =>
+    req<ControlOverview>('/api/toggle', { method: 'POST', body: JSON.stringify(payload) }),
+
+  listEndpoints: () => req<EndpointConfig[]>('/api/endpoints'),
+  saveEndpoint: (ep: EndpointConfig) =>
+    req<{ endpoint: EndpointConfig; telemetry: EndpointTelemetry | null }>('/api/endpoints', {
+      method: 'POST',
+      body: JSON.stringify(ep),
+    }),
+  deleteEndpoint: (id: string) =>
+    req<{ deleted: string }>(`/api/endpoints/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  probeAllEndpoints: () => req<EndpointTelemetry[]>('/api/endpoints/probe', { method: 'POST' }),
+  probeEndpoint: (id: string) =>
+    req<EndpointTelemetry>(`/api/endpoints/${encodeURIComponent(id)}/probe`, { method: 'POST' }),
+
+  listRepos: () => req<RepoConfig[]>('/api/repos'),
+  discoverRepos: () => req<RepoConfig[]>('/api/repos/discover', { method: 'POST' }),
+  updateRepo: (owner: string, name: string, patch: Partial<RepoConfig>) =>
+    req<RepoConfig>(`/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  pollRepos: () => req<{ ok: boolean; seen_open_prs: number }>('/api/repos/poll', { method: 'POST' }),
+
+  listPrs: (params?: { repo?: string; status?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.repo) q.set('repo', params.repo)
+    if (params?.status) q.set('status', params.status)
+    const qs = q.toString()
+    return req<PRItem[]>(`/api/prs${qs ? `?${qs}` : ''}`)
+  },
+  queuePr: (pr: PRItem) => req<PRItem>(`${splitPrPath(pr)}/queue`, { method: 'POST' }),
+  reviewNowPr: (pr: PRItem) => req<PRItem>(`${splitPrPath(pr)}/review-now`, { method: 'POST' }),
+  skipPr: (pr: PRItem) => req<PRItem>(`${splitPrPath(pr)}/skip`, { method: 'POST' }),
+  postPr: (pr: PRItem) =>
+    req<{ ok: boolean; message: string; pr: PRItem }>(`${splitPrPath(pr)}/post`, { method: 'POST' }),
+  approvePr: (pr: PRItem) =>
+    req<{ ok: boolean; message: string; pr: PRItem }>(`${splitPrPath(pr)}/approve`, { method: 'POST' }),
+  mergePr: (pr: PRItem, method = 'squash') =>
+    req<{ ok: boolean; message: string; pr: PRItem }>(`${splitPrPath(pr)}/merge`, {
+      method: 'POST',
+      body: JSON.stringify({ method }),
+    }),
+  sandboxPr: (pr: PRItem, command = '') =>
+    req<PRItem>(`${splitPrPath(pr)}/sandbox`, {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+  cancelActive: () => req<{ cancelled: boolean }>('/api/prs/cancel-active', { method: 'POST' }),
+
+  sandboxStatus: () => req<SandboxStatus>('/api/sandbox/status'),
+  sandboxStart: () => req<SandboxStatus>('/api/sandbox/start', { method: 'POST' }),
+  sandboxStop: () => req<SandboxStatus>('/api/sandbox/stop', { method: 'POST' }),
+
+  getLogs: (sinceId = 0, level = 'ALL') =>
+    req<{ entries: LogEntry[]; last_id: number; verbose: boolean; log_file: string }>(
+      `/api/logs?since_id=${sinceId}&level=${encodeURIComponent(level)}`,
+    ),
+  setLogsVerbose: (verbose: boolean) =>
+    req<{ verbose: boolean }>('/api/logs/verbose', { method: 'POST', body: JSON.stringify({ verbose }) }),
+  clearLogs: () => req<{ ok: boolean }>('/api/logs/clear', { method: 'POST' }),
+}
