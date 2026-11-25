@@ -360,3 +360,34 @@ def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
     assert csv_resp.status_code == 200
     assert "tanukura/model-mapper#1" in csv_resp.text
     assert "DeepSeek-V4.1-Flash-1017" in csv_resp.text
+
+    # Holistic PR review logs with cascading Org -> Repo -> PR filters
+    store.record_review_run(
+        ReviewRunMetric(
+            id="run_test2",
+            pr_id="otherorg/demo#7",
+            repo_full_name="otherorg/demo",
+            pr_number=7,
+            pr_title="Fix auth check",
+            finder_model="DeepSeek-V4.1-Flash-1017",
+            verdict="REQUEST_CHANGES",
+            summary="1 blocking issue",
+            report_markdown="Verdict: REQUEST_CHANGES\nP0 auth bypass",
+            review_logs="[prism] lens=security found P0",
+        )
+    )
+    all_logs = client.get("/api/review-logs").json()
+    assert all_logs["total"] == 2
+    assert set(all_logs["facets"]["orgs"]) == {"otherorg", "tanukura"}
+
+    org_logs = client.get("/api/review-logs?org=tanukura").json()
+    assert org_logs["total"] == 1
+    assert org_logs["entries"][0]["pr_id"] == "tanukura/model-mapper#1"
+
+    repo_logs = client.get("/api/review-logs?org=otherorg&repo=otherorg/demo&pr_id=otherorg/demo%237").json()
+    assert repo_logs["total"] == 1
+    assert "P0 auth bypass" in repo_logs["entries"][0]["report_markdown"]
+
+    q_logs = client.get("/api/review-logs?q=lens=security").json()
+    assert q_logs["total"] == 1
+    assert q_logs["entries"][0]["pr_id"] == "otherorg/demo#7"

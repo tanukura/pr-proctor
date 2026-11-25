@@ -137,6 +137,11 @@ class ReviewRunMetric(BaseModel):
     llm_requests: int = 0
     tool_calls: int = 0
     sample_count: int = 0
+    summary: str = ""
+    report_markdown: str = ""
+    review_logs: str = ""
+    smolvm_status: str = ""
+    smolvm_output: str = ""
     started_at: str = ""
     finished_at: str = Field(default_factory=utc_now_iso)
 

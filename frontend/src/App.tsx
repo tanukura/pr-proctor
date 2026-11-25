@@ -7,6 +7,7 @@ import {
   Gauge,
   GitPullRequest,
   Power,
+  ScrollText,
   Settings,
   Shield,
   Sliders,
@@ -14,6 +15,7 @@ import {
 import { api } from './api/client'
 import { LogDrawer } from './components/LogDrawer'
 import { ModalOverlay, StatusPill, ToggleSwitch } from './components/Shared'
+import { Logs } from './pages/Logs'
 import { Models } from './pages/Models'
 import { Overview } from './pages/Overview'
 import { Performance } from './pages/Performance'
@@ -22,7 +24,7 @@ import { Repos } from './pages/Repos'
 import { Sandbox } from './pages/Sandbox'
 import type { ControlOverview, PostingMode, ProctorSettings } from './types'
 
-type NavTab = 'overview' | 'prs' | 'repos' | 'models' | 'performance' | 'sandbox'
+type NavTab = 'overview' | 'prs' | 'repos' | 'models' | 'performance' | 'logs' | 'sandbox'
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('overview')
@@ -82,6 +84,7 @@ export default function App() {
     { id: 'repos', label: 'Repos & Rules', icon: FolderGit2 },
     { id: 'models', label: 'Models & Sparks', icon: Cpu },
     { id: 'performance', label: 'Performance', icon: Gauge },
+    { id: 'logs', label: 'Logs', icon: ScrollText },
     { id: 'sandbox', label: 'SmolVM Sandbox', icon: Box },
   ]
 
@@ -239,6 +242,7 @@ export default function App() {
             {tab === 'performance' && (
               <Performance activeRunMetrics={overview.extra?.active_run_metrics} />
             )}
+            {tab === 'logs' && <Logs />}
             {tab === 'sandbox' && (
               <Sandbox sandbox={overview.sandbox} settings={overview.settings} onGlobalRefresh={refresh} />
             )}

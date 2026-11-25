@@ -5,6 +5,8 @@ import type {
   LogEntry,
   ModelPerfSummary,
   PRItem,
+  PRReviewLogEntry,
+  PRReviewLogFacets,
   ProctorSettings,
   RepoConfig,
   ReviewRunMetric,
@@ -95,6 +97,19 @@ export const api = {
     const qs = q.toString()
     return req<{ runs: ReviewRunMetric[]; by_model: ModelPerfSummary[] }>(
       `/api/metrics/runs${qs ? `?${qs}` : ''}`,
+    )
+  },
+
+  getReviewLogs: (params?: { org?: string; repo?: string; pr_id?: string; verdict?: string; q?: string }) => {
+    const q = new URLSearchParams()
+    if (params?.org) q.set('org', params.org)
+    if (params?.repo) q.set('repo', params.repo)
+    if (params?.pr_id) q.set('pr_id', params.pr_id)
+    if (params?.verdict) q.set('verdict', params.verdict)
+    if (params?.q) q.set('q', params.q)
+    const qs = q.toString()
+    return req<{ entries: PRReviewLogEntry[]; total: number; facets: PRReviewLogFacets }>(
+      `/api/review-logs${qs ? `?${qs}` : ''}`,
     )
   },
 

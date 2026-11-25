@@ -449,35 +449,38 @@ class ProctorWorker:
 
             snap = sampler.snapshot()
             finished_iso = utc_now_iso()
-            self.store.record_review_run(
-                ReviewRunMetric(
-                    id=f"run_{uuid.uuid4().hex[:12]}",
-                    pr_id=pr.id,
-                    repo_full_name=pr.repo_full_name,
-                    pr_number=pr.number,
-                    pr_title=pr.title,
-                    finder_endpoint_id=settings.finder_endpoint_id,
-                    finder_model=settings.finder_model,
-                    checker_endpoint_id=settings.checker_endpoint_id,
-                    checker_model=settings.checker_model,
-                    verdict=result.verdict,
-                    blocking_count=result.blocking_count,
-                    advisory_count=result.advisory_count,
-                    duration_s=result.duration_s,
-                    avg_decode_tps=snap["avg_decode_tps"],
-                    peak_decode_tps=snap["peak_decode_tps"],
-                    avg_prefill_tps=snap["avg_prefill_tps"],
-                    peak_prefill_tps=snap["peak_prefill_tps"],
-                    peak_vram_bytes=snap["peak_vram_bytes"],
-                    estimated_decode_tokens=snap["estimated_decode_tokens"],
-                    estimated_prefill_tokens=snap["estimated_prefill_tokens"],
-                    llm_requests=result.llm_requests,
-                    tool_calls=result.tool_calls,
-                    sample_count=snap["sample_count"],
-                    started_at=pr.started_at,
-                    finished_at=finished_iso,
-                )
+            run_id = f"run_{uuid.uuid4().hex[:12]}"
+            run_metric = ReviewRunMetric(
+                id=run_id,
+                pr_id=pr.id,
+                repo_full_name=pr.repo_full_name,
+                pr_number=pr.number,
+                pr_title=pr.title,
+                finder_endpoint_id=settings.finder_endpoint_id,
+                finder_model=settings.finder_model,
+                checker_endpoint_id=settings.checker_endpoint_id,
+                checker_model=settings.checker_model,
+                verdict=result.verdict,
+                blocking_count=result.blocking_count,
+                advisory_count=result.advisory_count,
+                duration_s=result.duration_s,
+                avg_decode_tps=snap["avg_decode_tps"],
+                peak_decode_tps=snap["peak_decode_tps"],
+                avg_prefill_tps=snap["avg_prefill_tps"],
+                peak_prefill_tps=snap["peak_prefill_tps"],
+                peak_vram_bytes=snap["peak_vram_bytes"],
+                estimated_decode_tokens=snap["estimated_decode_tokens"],
+                estimated_prefill_tokens=snap["estimated_prefill_tokens"],
+                llm_requests=result.llm_requests,
+                tool_calls=result.tool_calls,
+                sample_count=snap["sample_count"],
+                summary=result.summary,
+                report_markdown=result.report_markdown,
+                review_logs=result.raw_logs,
+                started_at=pr.started_at,
+                finished_at=finished_iso,
             )
+            self.store.record_review_run(run_metric)
             log.info(
                 "Recorded perf metrics for %s (%s): avg=%.1f t/s, peak=%.1f t/s, prefill=%.1f t/s, ~%d tok",
                 pr.id,
@@ -526,6 +529,9 @@ class ProctorWorker:
                 pr.smolvm_output = sm_out
                 pr.status = PRStatus.CHANGES_REQUESTED
                 self.store.upsert_pr(pr)
+                run_metric.smolvm_status = sm_status
+                run_metric.smolvm_output = sm_out
+                self.store.record_review_run(run_metric)
 
             # Optional autonomous GitHub posting / approval / merge according to repo policy + posting identity
             if repo and pr.status in (PRStatus.APPROVED, PRStatus.CHANGES_REQUESTED, PRStatus.PARTIAL):

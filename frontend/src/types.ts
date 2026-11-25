@@ -215,6 +215,38 @@ export interface LogEntry {
   message: string
 }
 
+export interface PRReviewLogEntry {
+  id: string
+  pr_id: string
+  org: string
+  repo_full_name: string
+  pr_number: number
+  pr_title: string
+  url: string
+  verdict: string
+  status: string
+  finder_model: string
+  checker_model: string
+  duration_s: number
+  avg_decode_tps: number
+  peak_decode_tps: number
+  blocking_count: number
+  advisory_count: number
+  summary: string
+  report_markdown: string
+  review_logs: string
+  smolvm_status: string
+  smolvm_output: string
+  started_at: string
+  finished_at: string
+}
+
+export interface PRReviewLogFacets {
+  orgs: string[]
+  repos_by_org: Record<string, string[]>
+  prs_by_repo: Record<string, { pr_id: string; pr_number: number; pr_title: string }[]>
+}
+
 export interface ControlOverview {
   settings: ProctorSettings
   auto_yield: AutoYieldState

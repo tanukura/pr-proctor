@@ -366,6 +366,158 @@ def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> 
             headers={"Content-Disposition": 'attachment; filename="pr-proctor-metrics.csv"'},
         )
 
+    # --- Holistic PR Review Logs (Filterable by Org -> Repo -> PR) ---
+
+    @app.get("/api/review-logs")
+    def get_review_logs(
+        org: str | None = Query(default=None),
+        repo: str | None = Query(default=None),
+        pr_id: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=500),
+    ) -> dict[str, Any]:
+        runs = db.list_review_runs(limit=500)
+        prs = db.list_prs()
+        pr_by_id = {p.id: p for p in prs}
+
+        entries: list[dict[str, Any]] = []
+        represented_pr_ids: set[str] = set()
+
+        for r in runs:
+            owner = r.repo_full_name.split("/", 1)[0] if "/" in r.repo_full_name else ""
+            pr_obj = pr_by_id.get(r.pr_id)
+            represented_pr_ids.add(r.pr_id)
+            entries.append(
+                {
+                    "id": r.id,
+                    "pr_id": r.pr_id,
+                    "org": owner,
+                    "repo_full_name": r.repo_full_name,
+                    "pr_number": r.pr_number,
+                    "pr_title": r.pr_title or (pr_obj.title if pr_obj else ""),
+                    "url": pr_obj.url if pr_obj else f"https://github.com/{r.repo_full_name}/pull/{r.pr_number}",
+                    "verdict": r.verdict,
+                    "status": pr_obj.status.value if pr_obj else "completed",
+                    "finder_model": r.finder_model,
+                    "checker_model": r.checker_model,
+                    "duration_s": r.duration_s,
+                    "avg_decode_tps": r.avg_decode_tps,
+                    "peak_decode_tps": r.peak_decode_tps,
+                    "blocking_count": r.blocking_count,
+                    "advisory_count": r.advisory_count,
+                    "summary": r.summary or (pr_obj.summary if pr_obj else ""),
+                    "report_markdown": r.report_markdown or (pr_obj.report_markdown if pr_obj else ""),
+                    "review_logs": r.review_logs or (pr_obj.review_logs if pr_obj else ""),
+                    "smolvm_status": r.smolvm_status or (pr_obj.smolvm_status if pr_obj else ""),
+                    "smolvm_output": r.smolvm_output or (pr_obj.smolvm_output if pr_obj else ""),
+                    "started_at": r.started_at,
+                    "finished_at": r.finished_at,
+                }
+            )
+
+        # Include active/legacy PRs that have logs or reports even if not yet finalized in review_runs
+        for p in prs:
+            has_content = bool(p.review_logs or p.report_markdown or p.verdict or p.status == PRStatus.REVIEWING)
+            if not has_content:
+                continue
+            if p.id in represented_pr_ids and p.status != PRStatus.REVIEWING:
+                continue
+            owner = p.repo_full_name.split("/", 1)[0] if "/" in p.repo_full_name else ""
+            entries.append(
+                {
+                    "id": f"live_{p.id}" if p.status == PRStatus.REVIEWING else f"pr_{p.id}",
+                    "pr_id": p.id,
+                    "org": owner,
+                    "repo_full_name": p.repo_full_name,
+                    "pr_number": p.number,
+                    "pr_title": p.title,
+                    "url": p.url or f"https://github.com/{p.repo_full_name}/pull/{p.number}",
+                    "verdict": "REVIEWING" if p.status == PRStatus.REVIEWING else (p.verdict or p.status.value.upper()),
+                    "status": p.status.value,
+                    "finder_model": db.get_settings().finder_model,
+                    "checker_model": db.get_settings().checker_model,
+                    "duration_s": p.duration_s,
+                    "avg_decode_tps": 0.0,
+                    "peak_decode_tps": 0.0,
+                    "blocking_count": p.blocking_count,
+                    "advisory_count": p.advisory_count,
+                    "summary": p.summary,
+                    "report_markdown": p.report_markdown,
+                    "review_logs": p.review_logs,
+                    "smolvm_status": p.smolvm_status,
+                    "smolvm_output": p.smolvm_output,
+                    "started_at": p.started_at,
+                    "finished_at": p.finished_at or p.updated_at,
+                }
+            )
+
+        entries.sort(key=lambda e: (e["status"] != "reviewing", e["finished_at"] or e["started_at"] or ""), reverse=False)
+        # Keep active reviews pinned at top, then newest finished_at first
+        active_entries = [e for e in entries if e["status"] == "reviewing"]
+        done_entries = sorted(
+            [e for e in entries if e["status"] != "reviewing"],
+            key=lambda e: e["finished_at"] or e["started_at"] or "",
+            reverse=True,
+        )
+        all_entries = active_entries + done_entries
+
+        # Build cascading facets (Org -> Repo -> PR) from all recorded entries
+        orgs = sorted({e["org"] for e in all_entries if e["org"]}, key=str.lower)
+        repos_by_org: dict[str, list[str]] = {}
+        prs_by_repo: dict[str, list[dict[str, Any]]] = {}
+        seen_prs: dict[str, set[str]] = {}
+        for e in all_entries:
+            o = e["org"]
+            rp = e["repo_full_name"]
+            if o:
+                repos_by_org.setdefault(o, [])
+                if rp not in repos_by_org[o]:
+                    repos_by_org[o].append(rp)
+            if rp:
+                seen_prs.setdefault(rp, set())
+                if e["pr_id"] not in seen_prs[rp]:
+                    seen_prs[rp].add(e["pr_id"])
+                    prs_by_repo.setdefault(rp, []).append(
+                        {"pr_id": e["pr_id"], "pr_number": e["pr_number"], "pr_title": e["pr_title"]}
+                    )
+        for o in repos_by_org:
+            repos_by_org[o].sort(key=str.lower)
+        for rp in prs_by_repo:
+            prs_by_repo[rp].sort(key=lambda item: -int(item["pr_number"]))
+
+        # Apply user filters
+        filtered = all_entries
+        if org:
+            filtered = [e for e in filtered if e["org"].lower() == org.lower()]
+        if repo:
+            filtered = [e for e in filtered if e["repo_full_name"].lower() == repo.lower()]
+        if pr_id:
+            filtered = [e for e in filtered if e["pr_id"].lower() == pr_id.lower()]
+        if verdict:
+            filtered = [e for e in filtered if str(e["verdict"]).upper() == verdict.upper()]
+        if q:
+            needle = q.strip().lower()
+            filtered = [
+                e
+                for e in filtered
+                if needle in e["pr_id"].lower()
+                or needle in e["pr_title"].lower()
+                or needle in e["summary"].lower()
+                or needle in e["report_markdown"].lower()
+                or needle in e["review_logs"].lower()
+            ]
+
+        return {
+            "entries": filtered[:limit],
+            "total": len(filtered),
+            "facets": {
+                "orgs": orgs,
+                "repos_by_org": repos_by_org,
+                "prs_by_repo": prs_by_repo,
+            },
+        }
+
     # --- Logs ---
 
     @app.get("/api/logs")
