@@ -8,12 +8,12 @@
 
 # PR Proctor
 
-**Local-First Mission Control for Automated Prism PR Reviews, DGX Spark Auto-Yield, Token/s Benchmarking &amp; SmolVM Sandboxes**
+**Local-First Mission Control for Automated PR Reviews, DGX Spark Auto-Yield, Token/s Benchmarking &amp; SmolVM Sandboxes**
 
 <p>
   <a href="https://github.com/tanukura"><img src="https://img.shields.io/badge/Tanukura-Bento_v0.0.1-BA2F1D?style=flat" alt="Tanukura Bento v0.0.1" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-0EA5E9?style=flat" alt="License AGPL-3.0-only" /></a>
-  <a href="https://github.com/mpfaffenberger/prism"><img src="https://img.shields.io/badge/Review_Engine-Prism-7C3AED?style=flat" alt="Powered by Prism" /></a>
+  <a href="https://github.com/mpfaffenberger/prism"><img src="https://img.shields.io/badge/Native_Engine-Prism-7C3AED?style=flat" alt="Native Engine: Prism" /></a>
   <a href="DESIGN.md"><img src="https://img.shields.io/badge/Docs-DESIGN.md-10B981?style=flat" alt="System Design" /></a>
 </p>
 
@@ -30,7 +30,7 @@
 
 <p>
   <em>
-    Built on top of <a href="https://github.com/mpfaffenberger/prism"><strong>Prism</strong></a> by
+    Featuring native integration with <a href="https://github.com/mpfaffenberger/prism"><strong>Prism</strong></a> by
     <a href="https://github.com/mpfaffenberger">Michael Pfaffenberger</a> · Part of the
     <a href="https://github.com/tanukura"><strong>Tanukura Bento</strong></a> local-first AI developer platform.
   </em>
@@ -42,7 +42,7 @@
 
 ## Overview
 
-**PR Proctor** wraps [Prism](https://github.com/mpfaffenberger/prism)'s multi-lens static pull request reviewer in a durable, controllable **local Mission Control** designed for developers running their own inference hardware (**DGX Spark TP clusters**, **LM Studio**, **Ollama**, or any OpenAI-compatible `/v1` server).
+**PR Proctor** is a durable, controllable **local Mission Control** for automated pull request reviews—with native support for [Prism](https://github.com/mpfaffenberger/prism)'s multi-lens static review engine—built for developers running their own inference hardware (**DGX Spark TP clusters**, **LM Studio**, **Ollama**, or any OpenAI-compatible `/v1` server).
 
 > For full system architecture, Mermaid workflow diagrams, state machines, SQLite schema, and REST API contracts, see **[DESIGN.md](DESIGN.md)**.
 
@@ -77,7 +77,7 @@
 | **Backend & CLI** | Python 3.12+, FastAPI, Uvicorn, Pydantic v2, httpx, Typer, Rich |
 | **Storage** | SQLite (WAL mode) — durable backlog, policies, telemetry & `review_runs` benchmarks |
 | **Frontend** | React 19, TypeScript 5, Tailwind CSS v4, Vite, Lucide Icons |
-| **Review Engine** | [Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism) via WSL2 Ubuntu |
+| **Native Review Engine** | [Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism) via WSL2 Ubuntu *(extensible engine bridge)* |
 | **Sandbox** | WSL2 Ubuntu `/dev/kvm`, `smolmachines`, `autoreviewer-sandboxd` |
 | **GitHub Auth** | `gh` CLI OS keyring (`gh auth token`) — zero secrets persisted on disk |
 | **Tooling** | `uv`, `bun`, `ruff`, `pytest`, `tsc` |
@@ -146,7 +146,7 @@ bun run build
 
 ## Acknowledgments & Upstream Credit
 
-- **[Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism)** by **[Michael Pfaffenberger](https://github.com/mpfaffenberger)** — PR Proctor is built directly around Prism's multi-lens Finder/Checker static review engine (`autoreviewer-review-pr`) and SmolVM sandbox daemon (`autoreviewer-sandboxd`). All core review intelligence belongs to Prism; PR Proctor acts as an operator-owned local mission control, Auto-Yield scheduler, benchmark tracker, and web UI while keeping upstream Prism untouched.
+- **[Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism)** by **[Michael Pfaffenberger](https://github.com/mpfaffenberger)** — Supported as PR Proctor's **native** static PR review engine (`autoreviewer-review-pr`) and SmolVM sandbox daemon (`autoreviewer-sandboxd`). PR Proctor keeps upstream Prism completely untouched behind a clean engine bridge so additional review engines can also be integrated over time while Prism works out of the box.
 
 ---
 

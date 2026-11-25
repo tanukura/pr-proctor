@@ -9,7 +9,7 @@
 <p>
   <a href="README.md"><img src="https://img.shields.io/badge/Back_to-README-18181B?style=flat" alt="Back to README" /></a>
   <a href="https://github.com/tanukura"><img src="https://img.shields.io/badge/Tanukura-Bento_v0.0.1-BA2F1D?style=flat" alt="Tanukura Bento v0.0.1" /></a>
-  <a href="https://github.com/mpfaffenberger/prism"><img src="https://img.shields.io/badge/Engine-Prism-7C3AED?style=flat" alt="Prism" /></a>
+  <a href="https://github.com/mpfaffenberger/prism"><img src="https://img.shields.io/badge/Native_Engine-Prism-7C3AED?style=flat" alt="Native Engine: Prism" /></a>
 </p>
 
 </div>
@@ -22,7 +22,7 @@
 
 1. **Single-Process Local Daemon:** One FastAPI + Uvicorn process serves the REST API, background supervisor threads, and compiled React SPA on `127.0.0.1:8765`—no external Redis, Postgres, or Docker daemon required.
 2. **Durable Local State:** SQLite in `WAL` mode (`%APPDATA%\pr-proctor\state.db` on Windows, `~/.local/share/pr-proctor/state.db` on Linux/macOS) with automatic crash recovery and forward-compatible schema migrations.
-3. **Zero Upstream Drift:** Upstream **[Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism)** lives in its own untouched checkout. PR Proctor communicates solely via operator-owned config (`data/prism.json`), environment variables, and the `data/run-review.sh` WSL2 entrypoint.
+3. **Clean Engine Bridge (Prism Native, Zero Upstream Drift):** **[Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism)** is supported as PR Proctor's native review engine in its own untouched checkout. PR Proctor communicates solely via operator-owned config (`data/prism.json`), environment variables, and the `data/run-review.sh` WSL2 entrypoint—keeping the review engine decoupled so additional engines can be plugged in alongside Prism.
 4. **Zero Secrets on Disk:** GitHub tokens are resolved dynamically at runtime via `GITHUB_TOKEN` or `gh auth token` (OS keyring). LLM endpoint credentials store only an optional environment variable name (`api_key_env`).
 5. **Platform Interoperability:** Built to plug into Tanukura's unifying **Bento** platform layer so CLI tools, agent workflows (like `code-puppy`'s `prism-sandbox-review`), and sibling Bento apps can discover and coordinate with each other natively.
 
