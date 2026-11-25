@@ -19,6 +19,7 @@ export interface ProctorSettings {
   idle_cooldown_s: number
   poll_interval_s: number
   telemetry_interval_s: number
+  active_probe_interval_s: number
   posting_mode: PostingMode
   include_forks: boolean
   smolvm_on_blocking: boolean
@@ -259,6 +260,7 @@ export interface ControlOverview {
   active_pr: PRItem | null
   extra?: {
     active_run_metrics?: ActiveRunMetrics | null
+    latest_run?: ReviewRunMetric | null
     prism_app_configured?: boolean
   }
 }

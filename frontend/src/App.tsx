@@ -45,11 +45,12 @@ export default function App() {
     }
   }, [])
 
+  const hasActivePr = Boolean(overview?.active_pr)
   useEffect(() => {
     refresh()
-    const id = setInterval(refresh, 3500)
+    const id = setInterval(refresh, hasActivePr ? 1500 : 3000)
     return () => clearInterval(id)
-  }, [refresh])
+  }, [refresh, hasActivePr])
 
   const handleToggleMaster = async () => {
     if (!overview) return
@@ -281,19 +282,41 @@ export default function App() {
               </select>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <label className="block text-zinc-400 mb-1">Auto-Yield Cooldown (s)</label>
+                <label className="block text-zinc-400 mb-1">Idle Probe (s)</label>
                 <input
                   type="number"
-                  min={5}
-                  max={600}
-                  value={draftSettings.idle_cooldown_s}
+                  min={1}
+                  max={60}
+                  value={draftSettings.telemetry_interval_s}
                   onChange={(e) =>
-                    setDraftSettings({ ...draftSettings, idle_cooldown_s: Number(e.target.value) || 60 })
+                    setDraftSettings({
+                      ...draftSettings,
+                      telemetry_interval_s: Math.max(1, Number(e.target.value) || 5),
+                    })
                   }
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-zinc-100"
                 />
+                <div className="text-[10px] text-zinc-500 mt-0.5">Spark check when idle</div>
+              </div>
+              <div>
+                <label className="block text-zinc-400 mb-1">Active Job Probe (s)</label>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0.5}
+                  max={15}
+                  value={draftSettings.active_probe_interval_s ?? 1.5}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      active_probe_interval_s: Math.max(0.5, Number(e.target.value) || 1.5),
+                    })
+                  }
+                  className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-zinc-100"
+                />
+                <div className="text-[10px] text-zinc-500 mt-0.5">tok/s sampling in job</div>
               </div>
               <div>
                 <label className="block text-zinc-400 mb-1">GitHub Poll (s)</label>
@@ -303,23 +326,25 @@ export default function App() {
                   max={3600}
                   value={draftSettings.poll_interval_s}
                   onChange={(e) =>
-                    setDraftSettings({ ...draftSettings, poll_interval_s: Number(e.target.value) || 60 })
+                    setDraftSettings({ ...draftSettings, poll_interval_s: Math.max(15, Number(e.target.value) || 60) })
                   }
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-zinc-100"
                 />
+                <div className="text-[10px] text-zinc-500 mt-0.5">PR discovery interval</div>
               </div>
               <div>
-                <label className="block text-zinc-400 mb-1">Telemetry Tick (s)</label>
+                <label className="block text-zinc-400 mb-1">Auto-Yield Cooldown</label>
                 <input
                   type="number"
-                  min={2}
-                  max={60}
-                  value={draftSettings.telemetry_interval_s}
+                  min={5}
+                  max={600}
+                  value={draftSettings.idle_cooldown_s}
                   onChange={(e) =>
-                    setDraftSettings({ ...draftSettings, telemetry_interval_s: Number(e.target.value) || 5 })
+                    setDraftSettings({ ...draftSettings, idle_cooldown_s: Math.max(5, Number(e.target.value) || 60) })
                   }
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-1.5 text-zinc-100"
                 />
+                <div className="text-[10px] text-zinc-500 mt-0.5">Wait (s) after busy</div>
               </div>
             </div>
 

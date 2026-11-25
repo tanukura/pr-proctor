@@ -262,10 +262,14 @@ def test_fastapi_endpoints_smoke(tmp_path: Path) -> None:
     assert ov["settings"]["enabled"] is False
     assert ov["auto_yield"]["state"] == "paused_manual"
 
-    # Toggle master ON via API
+    # Toggle master ON via API & verify probing interval persistence
     toggled = client.post("/api/toggle", json={"enabled": True, "idle_cooldown_s": 45}).json()
     assert toggled["settings"]["enabled"] is True
     assert toggled["settings"]["idle_cooldown_s"] == 45
+
+    updated_s = client.put("/api/settings", json={"telemetry_interval_s": 2, "active_probe_interval_s": 1.0}).json()
+    assert updated_s["telemetry_interval_s"] == 2
+    assert updated_s["active_probe_interval_s"] == 1.0
 
     # Repo update & PR queue endpoints
     repo = client.put("/api/repos/tanukura/model-mapper", json={"watched": True, "auto_approve_bots": True}).json()
@@ -292,6 +296,19 @@ def test_fastapi_endpoints_smoke(tmp_path: Path) -> None:
 
 def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
     sampler = _RunMetricsSampler(pr_id="tanukura/model-mapper#1", model="DeepSeek-V4.1-Flash-1017")
+    # Idle samples (0.0 t/s) before & after active job work must NOT dilute job averages
+    sampler.add_sample(
+        EndpointTelemetry(
+            endpoint_id="ep_spark_tp",
+            name="Spark",
+            kind=EndpointKind.SPARK,
+            online=True,
+            decode_tps=0.0,
+            prefill_tps=0.0,
+            memory_active_bytes=100_000_000_000,
+        ),
+        now_mono=5.0,
+    )
     sampler.add_sample(
         EndpointTelemetry(
             endpoint_id="ep_spark_tp",
@@ -316,12 +333,25 @@ def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
         ),
         now_mono=15.0,
     )
+    sampler.add_sample(
+        EndpointTelemetry(
+            endpoint_id="ep_spark_tp",
+            name="Spark",
+            kind=EndpointKind.SPARK,
+            online=True,
+            decode_tps=0.0,
+            prefill_tps=0.0,
+            memory_active_bytes=100_000_000_000,
+        ),
+        now_mono=20.0,
+    )
     snap = sampler.snapshot()
     assert snap["avg_decode_tps"] == 50.0
     assert snap["peak_decode_tps"] == 60.0
     assert snap["avg_prefill_tps"] == 400.0
+    assert snap["peak_prefill_tps"] == 480.0
     assert snap["peak_vram_bytes"] == 112_000_000_000
-    assert snap["estimated_decode_tokens"] == 300  # 60 t/s * 5s
+    assert snap["estimated_decode_tokens"] == 500  # 40*5 + 60*5
 
     store = ProctorStore(db_path=tmp_path / "metrics.db")
     store.record_review_run(

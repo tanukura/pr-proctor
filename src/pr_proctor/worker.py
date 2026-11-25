@@ -108,6 +108,7 @@ class ProctorWorker:
         self._active_review_thread: threading.Thread | None = None
         self._active_pr_id: str | None = None
         self._active_sampler: _RunMetricsSampler | None = None
+        self._active_log_lines: list[str] = []
         self._cancel_event: threading.Event | None = None
 
         self._latest_telemetry: dict[str, EndpointTelemetry] = {}
@@ -176,7 +177,7 @@ class ProctorWorker:
                 except Exception:
                     pass
 
-            interval = max(2, int(self.store.get_settings().telemetry_interval_s))
+            interval = max(1, int(self.store.get_settings().telemetry_interval_s))
             self._stop_event.wait(timeout=interval)
 
     def refresh_telemetry_now(self) -> list[EndpointTelemetry]:
@@ -407,7 +408,10 @@ class ProctorWorker:
 
             pr.status = PRStatus.REVIEWING
             pr.started_at = utc_now_iso()
-            pr.review_logs = ""
+            start_banner = f"[proctor] Launching Prism review for {pr.id} (finder={settings.finder_model}, checker={settings.checker_model})..."
+            with self._lock:
+                self._active_log_lines = [start_banner]
+            pr.review_logs = start_banner
             pr.summary = f"Reviewing via {settings.finder_model}..."
             self.store.upsert_pr(pr)
 
@@ -420,14 +424,21 @@ class ProctorWorker:
                 self.store.upsert_pr(pr)
                 return
 
-            log_buf: list[str] = []
+            last_flush_mono = time.monotonic()
 
             def _on_line(line: str) -> None:
-                log_buf.append(line)
-                if len(log_buf) % 10 == 0:
+                nonlocal last_flush_mono
+                with self._lock:
+                    self._active_log_lines.append(line)
+                    if len(self._active_log_lines) > 500:
+                        self._active_log_lines = self._active_log_lines[-400:]
+                    snapshot_text = "\n".join(self._active_log_lines[-200:])
+                now_m = time.monotonic()
+                if now_m - last_flush_mono >= 1.5:
+                    last_flush_mono = now_m
                     cur = self.store.get_pr(pr_id)
                     if cur:
-                        cur.review_logs = "\n".join(log_buf[-400:])
+                        cur.review_logs = snapshot_text
                         self.store.upsert_pr(cur)
 
             sampler = _RunMetricsSampler(pr_id=pr.id, model=settings.finder_model)
@@ -438,15 +449,31 @@ class ProctorWorker:
 
             def _sample_loop() -> None:
                 while not sampler_stop.is_set() and not self._stop_event.is_set():
+                    cur_settings = self.store.get_settings()
+                    probe_every = max(0.5, min(15.0, float(cur_settings.active_probe_interval_s)))
                     if sample_ep and sample_ep.enabled:
                         try:
                             tel = probe_endpoint(sample_ep, timeout=2.0)
                             sampler.add_sample(tel)
                             with self._lock:
                                 self._latest_telemetry[sample_ep.id] = tel
+                            if sample_ep.is_primary_yield_source:
+                                self.store.record_telemetry(
+                                    TelemetryPoint(
+                                        timestamp=tel.checked_at,
+                                        endpoint_id=tel.endpoint_id,
+                                        connections=tel.connections,
+                                        decode_tps=tel.decode_tps,
+                                        prefill_tps=tel.prefill_tps,
+                                        memory_active_bytes=tel.memory_active_bytes,
+                                        status=tel.status,
+                                        active_pr_id=pr.id,
+                                        active_model=tel.active_model or cur_settings.finder_model,
+                                    )
+                                )
                         except Exception:
                             pass
-                    sampler_stop.wait(timeout=1.5)
+                    sampler_stop.wait(timeout=probe_every)
 
             t_sampler = threading.Thread(target=_sample_loop, name=f"tps-sampler-{pr.id}", daemon=True)
             t_sampler.start()
@@ -583,6 +610,7 @@ class ProctorWorker:
             with self._lock:
                 self._active_pr_id = None
                 self._active_sampler = None
+                self._active_log_lines = []
                 self._cancel_event = None
 
     # --- Sandbox ---
@@ -679,6 +707,8 @@ class ProctorWorker:
                     )
                 tels.append(tel)
             active_pr = self.store.get_pr(self._active_pr_id) if self._active_pr_id else None
+            if active_pr is not None and self._active_log_lines:
+                active_pr.review_logs = "\n".join(self._active_log_lines[-200:])
             ay = self._latest_auto_yield
             # Re-evaluate immediately so toggling Master ON/OFF reflects right away in UI
             primary_tel = next((t for t in tels if t.endpoint_id == primary_id), tels[0] if tels else None)
@@ -693,7 +723,9 @@ class ProctorWorker:
             gh_orgs = list(self._github_orgs)
             active_metrics = self._active_sampler.snapshot() if self._active_sampler else None
 
-        history = self.store.get_telemetry_history(endpoint_id=primary_id or None, limit=90)
+        history = self.store.get_telemetry_history(endpoint_id=primary_id or None, limit=120)
+        recent_runs = self.store.list_review_runs(limit=1)
+        latest_run = recent_runs[0].model_dump() if recent_runs else None
         return ControlOverview(
             settings=settings,
             auto_yield=ay,
@@ -706,6 +738,7 @@ class ProctorWorker:
             active_pr=active_pr,
             extra={
                 "active_run_metrics": active_metrics,
+                "latest_run": latest_run,
                 "prism_app_configured": prism_app_configured(),
             },
         )
