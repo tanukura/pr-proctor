@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from pr_proctor.api import create_app
 from pr_proctor.db import ProctorStore
 from pr_proctor.github_bridge import (
+    _extract_github_review_state,
     classify_author,
     default_repo_config,
     resolve_posting_mode,
@@ -391,3 +392,19 @@ def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
     q_logs = client.get("/api/review-logs?q=lens=security").json()
     assert q_logs["total"] == 1
     assert q_logs["entries"][0]["pr_id"] == "otherorg/demo#7"
+
+    # Hydrating existing upstream Prism reviews directly from GitHub review payloads
+    hydrated = _extract_github_review_state(
+        reviews=[
+            {
+                "state": "APPROVED",
+                "author": {"login": "prism[bot]"},
+                "body": "Looks solid.\n<!-- autoreviewer:state APPROVE outside=0 complete=1 -->\n<!-- autoreviewer:verdict -->",
+            }
+        ],
+        review_decision="APPROVED",
+    )
+    assert hydrated["github_approved"] is True
+    assert hydrated["github_posted"] is True
+    assert hydrated["imported_verdict"] == "APPROVE"
+    assert "prism[bot]" in hydrated["github_posted_as"]

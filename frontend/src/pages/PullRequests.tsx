@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Box,
   Building2,
   Check,
@@ -7,6 +8,7 @@ import {
   ChevronRight,
   ExternalLink,
   GitMerge,
+  History,
   Play,
   RefreshCw,
   Send,
@@ -16,7 +18,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { formatRelative, ModalOverlay, StatusPill } from '../components/Shared'
-import type { PRItem, PRStatus, RepoConfig } from '../types'
+import type { PostingMode, PRItem, PRStatus, RepoConfig } from '../types'
 
 type ScopeFilter = 'all' | 'org' | 'personal'
 
@@ -64,11 +66,15 @@ export function PullRequests({
   githubUser,
   githubOrgs,
   includeForks,
+  postingMode,
+  prismAppConfigured,
   onGlobalRefresh,
 }: {
   githubUser: string
   githubOrgs: string[]
   includeForks: boolean
+  postingMode: PostingMode
+  prismAppConfigured: boolean
   onGlobalRefresh: () => void
 }) {
   const [prs, setPrs] = useState<PRItem[]>([])
@@ -240,16 +246,66 @@ export function PullRequests({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={polling}
-          onClick={handlePoll}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500 text-zinc-950 hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${polling ? 'animate-spin' : ''}`} />
-          Poll GitHub Now
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={polling}
+            onClick={async () => {
+              setPolling(true)
+              try {
+                const imp = await api.importPrismHistory()
+                const res = await api.pollRepos()
+                await load()
+                onGlobalRefresh()
+                flash(
+                  `Synced GitHub (${res.seen_open_prs} open PRs) & imported ${imp.imported_runs} local Prism workflow record(s).`,
+                )
+              } catch (err) {
+                flash(`Sync failed: ${err}`)
+              } finally {
+                setPolling(false)
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-50 cursor-pointer"
+          >
+            <History className="w-3.5 h-3.5" />
+            Sync Prism History
+          </button>
+          <button
+            type="button"
+            disabled={polling}
+            onClick={handlePoll}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-cyan-500 text-zinc-950 hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${polling ? 'animate-spin' : ''}`} />
+            Poll GitHub Now
+          </button>
+        </div>
       </div>
+
+      {postingMode === 'prism_app' && !prismAppConfigured && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>
+              Posting Identity is <strong>Prism Bot App</strong>, but GitHub App credentials (
+              <code>GITHUB_APP_ID</code> + <code>.pem</code>) are not configured yet — Prism verdicts stay local and
+              won&apos;t approve on GitHub until configured or switched.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await api.updateSettings({ posting_mode: 'user_gh' })
+              onGlobalRefresh()
+              flash('Switched Posting Identity to User via gh CLI — you can now approve PRs on GitHub.')
+            }}
+            className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-400 text-zinc-950 hover:bg-amber-300 cursor-pointer shrink-0"
+          >
+            Switch to User (gh CLI)
+          </button>
+        </div>
+      )}
 
       {toast && (
         <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
@@ -362,12 +418,19 @@ export function PullRequests({
                                 </StatusPill>
                               </td>
                               <td className="px-3 py-3">
-                                <StatusPill tone={statusTone(pr.status)}>{pr.status.replace('_', ' ')}</StatusPill>
-                                {(pr.blocking_count > 0 || pr.advisory_count > 0) && (
-                                  <div className="text-[11px] text-zinc-400 mt-1">
-                                    {pr.blocking_count} blocking · {pr.advisory_count} adv
-                                  </div>
-                                )}
+                                <div className="flex flex-col items-start gap-1">
+                                  <StatusPill tone={statusTone(pr.status)}>
+                                    {pr.status === 'approved' ? 'Prism: APPROVE' : pr.status.replace('_', ' ')}
+                                  </StatusPill>
+                                  {pr.status === 'approved' && !pr.github_approved && (
+                                    <span className="text-[10px] text-amber-300/90">Pending GH approval</span>
+                                  )}
+                                  {(pr.blocking_count > 0 || pr.advisory_count > 0) && (
+                                    <div className="text-[11px] text-zinc-400">
+                                      {pr.blocking_count} blocking · {pr.advisory_count} adv
+                                    </div>
+                                  )}
+                                </div>
                               </td>
                               <td className="px-3 py-3">
                                 {pr.smolvm_status ? (
@@ -392,6 +455,26 @@ export function PullRequests({
                               </td>
                               <td className="px-4 py-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                                 <div className="inline-flex items-center gap-1.5">
+                                  {pr.status === 'approved' && !pr.github_approved && (
+                                    <button
+                                      type="button"
+                                      title="Manually approve this PR on GitHub now"
+                                      onClick={() => runAction('Approve on GH', () => api.approvePr(pr))}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-500/40 text-[11px] font-medium cursor-pointer"
+                                    >
+                                      <Check className="w-3.5 h-3.5" /> Approve
+                                    </button>
+                                  )}
+                                  {pr.github_approved && (
+                                    <button
+                                      type="button"
+                                      title="Squash merge approved PR on GitHub"
+                                      onClick={() => runAction('Squash Merge', () => api.mergePr(pr))}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-violet-500/20 text-violet-300 hover:bg-violet-500/30 border border-violet-500/40 text-[11px] font-medium cursor-pointer"
+                                    >
+                                      <GitMerge className="w-3.5 h-3.5" /> Merge
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     title="Run Prism review now"

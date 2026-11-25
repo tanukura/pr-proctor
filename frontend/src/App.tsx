@@ -224,6 +224,8 @@ export default function App() {
                 githubUser={overview.github_user}
                 githubOrgs={overview.github_orgs}
                 includeForks={overview.settings.include_forks}
+                postingMode={overview.settings.posting_mode}
+                prismAppConfigured={Boolean(overview.extra?.prism_app_configured)}
                 onGlobalRefresh={refresh}
               />
             )}

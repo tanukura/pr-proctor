@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 from typing import Any
 
@@ -11,6 +13,26 @@ from pr_proctor.logging_bus import get_logger
 from pr_proctor.models import PostingMode, PRItem, PRStatus, RepoConfig, utc_now_iso
 
 log = get_logger("github")
+
+PRISM_VERDICT_MARKER = "<!-- autoreviewer:verdict -->"
+PRISM_STATE_RE = re.compile(r"<!-- autoreviewer:state (APPROVE|REQUEST_CHANGES|COMMENT)\b")
+PROCTOR_MARKER = "<!-- pr-proctor-review -->"
+
+
+def prism_app_configured() -> bool:
+    """Return True if real Prism GitHub App credentials (non-zero App ID + real PEM key) are present."""
+    raw_id = os.environ.get("GITHUB_APP_ID", "").strip()
+    key_path_str = os.environ.get("PRISM_PRIVATE_KEY_PATH", "").strip()
+    if not raw_id.isdigit() or int(raw_id) <= 0 or not key_path_str:
+        return False
+    p = Path(key_path_str)
+    if p.name == "cli-placeholder.pem" or not p.is_file():
+        return False
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")[:200]
+        return "PRIVATE KEY" in head and "PLACEHOLDER" not in head.upper()
+    except OSError:
+        return False
 
 KNOWN_BOT_SUFFIXES = ("[bot]", "-bot")
 KNOWN_BOT_LOGINS = {
@@ -176,8 +198,64 @@ def _rollup_ci_status(checks: Any) -> str:
     return "success" if saw_success else "unknown"
 
 
+def _extract_github_review_state(reviews: Any, review_decision: str = "") -> dict[str, Any]:
+    """Hydrate existing Prism, PR Proctor, or human GitHub reviews so prior history is picked up seamlessly."""
+    info: dict[str, Any] = {
+        "github_approved": review_decision.upper() == "APPROVED",
+        "github_posted": False,
+        "github_posted_as": "",
+        "imported_verdict": "",
+        "imported_body": "",
+        "imported_summary": "",
+    }
+    if not isinstance(reviews, list) or not reviews:
+        return info
+
+    latest_prism: dict[str, Any] | None = None
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        state = str(rev.get("state") or "").upper()
+        body = str(rev.get("body") or "")
+        author_obj = rev.get("author") if isinstance(rev.get("author"), dict) else {}
+        author_login = str(author_obj.get("login") or "")
+
+        if state == "APPROVED":
+            info["github_approved"] = True
+
+        is_prism = PRISM_VERDICT_MARKER in body or bool(PRISM_STATE_RE.search(body))
+        is_proctor = PROCTOR_MARKER in body
+        if is_prism or is_proctor:
+            latest_prism = {
+                "state": state,
+                "body": body,
+                "author": author_login,
+                "is_prism": is_prism,
+            }
+
+    if latest_prism:
+        body = latest_prism["body"]
+        state = latest_prism["state"]
+        m_state = PRISM_STATE_RE.search(body)
+        verdict = m_state.group(1) if m_state else ("APPROVE" if state == "APPROVED" else state or "COMMENT")
+        info["github_posted"] = True
+        info["github_posted_as"] = (
+            f"prism ({latest_prism['author']})" if latest_prism["is_prism"] else f"pr-proctor ({latest_prism['author']})"
+        )
+        info["imported_verdict"] = verdict
+        info["imported_body"] = body
+        info["imported_summary"] = (
+            f"Imported from GitHub ({info['github_posted_as']}): {verdict}"
+        )
+    elif info["github_approved"]:
+        info["github_posted"] = True
+        info["github_posted_as"] = "github"
+
+    return info
+
+
 def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
-    """Fetch currently open PRs for a watched repository using `gh pr list`."""
+    """Fetch currently open PRs for a watched repository using `gh pr list` (including existing reviews)."""
     rc, out, err = _run_gh(
         [
             "pr",
@@ -189,7 +267,7 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
             "--limit",
             "30",
             "--json",
-            "number,title,author,isDraft,headRefOid,baseRefName,headRefName,url,statusCheckRollup",
+            "number,title,author,isDraft,headRefOid,baseRefName,headRefName,url,statusCheckRollup,reviews,reviewDecision",
         ],
         timeout=20.0,
     )
@@ -216,6 +294,15 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
         author_login = str(author_obj.get("login") or "unknown")
         is_bot = bool(author_obj.get("is_bot", False))
         cat = "bot" if is_bot else classify_author(author_login, owner_login)
+        rev_info = _extract_github_review_state(row.get("reviews"), str(row.get("reviewDecision") or ""))
+
+        status = PRStatus.DISCOVERED
+        verdict = rev_info["imported_verdict"]
+        if verdict == "APPROVE":
+            status = PRStatus.APPROVED
+        elif verdict == "REQUEST_CHANGES":
+            status = PRStatus.CHANGES_REQUESTED
+
         items.append(
             PRItem(
                 id=f"{repo_full_name}#{num}",
@@ -230,7 +317,13 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
                 head_ref=str(row.get("headRefName") or ""),
                 url=str(row.get("url") or f"https://github.com/{repo_full_name}/pull/{num}"),
                 ci_status=_rollup_ci_status(row.get("statusCheckRollup")),
-                status=PRStatus.DISCOVERED,
+                status=status,
+                verdict=verdict,
+                summary=rev_info["imported_summary"],
+                report_markdown=rev_info["imported_body"],
+                github_posted=rev_info["github_posted"],
+                github_posted_as=rev_info["github_posted_as"],
+                github_approved=rev_info["github_approved"],
                 updated_at=utc_now_iso(),
             )
         )
@@ -292,9 +385,14 @@ def post_pr_review(
         return False, "Posting mode is set to Dashboard Only — review kept local."
 
     if mode == PostingMode.PRISM_APP:
+        if not prism_app_configured():
+            return (
+                False,
+                "Prism GitHub App credentials (GITHUB_APP_ID + PRISM_PRIVATE_KEY_PATH) are not configured yet — switch Posting Identity to 'User via gh CLI' in Settings or Repos & Rules to approve on GitHub now.",
+            )
         return (
             False,
-            "Dedicated Prism GitHub App credentials are not configured yet — switch to User (`gh`) or Dashboard Only.",
+            "Prism GitHub App webhook server posts reviews directly via its own App installation token; use 'User via gh CLI' for local CLI-triggered approvals.",
         )
 
     header = f"<!-- pr-proctor-review -->\n### PR Proctor (Prism) Review — `{verdict}`\n\n"

@@ -88,6 +88,8 @@ export const api = {
   sandboxStatus: () => req<SandboxStatus>('/api/sandbox/status'),
   sandboxStart: () => req<SandboxStatus>('/api/sandbox/start', { method: 'POST' }),
   sandboxStop: () => req<SandboxStatus>('/api/sandbox/stop', { method: 'POST' }),
+  importPrismHistory: () =>
+    req<{ imported_runs: number; sources_checked: string[] }>('/api/prism/import', { method: 'POST' }),
 
   getMetricRuns: (params?: { model?: string; repo?: string; limit?: number }) => {
     const q = new URLSearchParams()

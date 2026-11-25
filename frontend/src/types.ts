@@ -259,5 +259,6 @@ export interface ControlOverview {
   active_pr: PRItem | null
   extra?: {
     active_run_metrics?: ActiveRunMetrics | null
+    prism_app_configured?: boolean
   }
 }

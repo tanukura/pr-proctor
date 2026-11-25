@@ -25,6 +25,7 @@ from pr_proctor.github_bridge import (
 from pr_proctor.logging_bus import clear_logs, get_logger, get_logs, set_verbose, setup_logging
 from pr_proctor.models import EndpointConfig, PRStatus, RepoConfig, utc_now_iso
 from pr_proctor.prism_bridge import sync_prism_config
+from pr_proctor.prism_import import import_prism_history
 from pr_proctor.worker import ProctorWorker
 
 log = get_logger("api")
@@ -278,6 +279,10 @@ def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> 
     @app.post("/api/sandbox/stop")
     def sandbox_stop() -> dict[str, Any]:
         return worker.stop_sandbox().model_dump()
+
+    @app.post("/api/prism/import")
+    def import_existing_prism_state() -> dict[str, Any]:
+        return import_prism_history(db, db.get_settings())
 
     # --- GitHub Webhook Receiver (Future GitHub App Ready) ---
 

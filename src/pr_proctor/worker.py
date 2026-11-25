@@ -16,6 +16,7 @@ from pr_proctor.github_bridge import (
     merge_pr_on_github,
     poll_repo_prs,
     post_pr_review,
+    prism_app_configured,
     resolve_posting_mode,
     should_auto_approve,
     should_auto_merge,
@@ -311,7 +312,10 @@ class ProctorWorker:
                 total_seen += 1
                 existing = self.store.get_pr(incoming.id)
                 if existing is None:
-                    if should_auto_review(incoming, repo):
+                    # If GitHub already has a Prism verdict / approval, preserve that imported state
+                    if incoming.github_posted or incoming.github_approved:
+                        log.info("Hydrated existing GitHub/Prism review state for %s (%s)", incoming.id, incoming.verdict or "approved")
+                    elif should_auto_review(incoming, repo):
                         incoming.status = PRStatus.QUEUED
                         incoming.queued_at = utc_now_iso()
                         log.info("Backlogged new PR %s (%s) per repo policy", incoming.id, incoming.author_category)
@@ -319,7 +323,7 @@ class ProctorWorker:
                         incoming.status = PRStatus.DISCOVERED
                     self.store.upsert_pr(incoming)
                 else:
-                    # Update metadata; if head_sha changed (new commits pushed), re-queue if auto-review applies
+                    # Update metadata; sync live GitHub approval/posted state; re-queue on new commit
                     sha_changed = bool(incoming.head_sha and existing.head_sha and incoming.head_sha != existing.head_sha)
                     existing.title = incoming.title
                     existing.is_draft = incoming.is_draft
@@ -328,8 +332,22 @@ class ProctorWorker:
                     existing.head_ref = incoming.head_ref
                     existing.url = incoming.url
                     existing.author_category = incoming.author_category
+                    if incoming.github_approved:
+                        existing.github_approved = True
+                    if incoming.github_posted and not existing.github_posted:
+                        existing.github_posted = True
+                        existing.github_posted_as = incoming.github_posted_as
+                        if not existing.report_markdown and incoming.report_markdown:
+                            existing.report_markdown = incoming.report_markdown
+                        if not existing.verdict and incoming.verdict:
+                            existing.verdict = incoming.verdict
+                            if incoming.verdict == "APPROVE":
+                                existing.status = PRStatus.APPROVED
+                            elif incoming.verdict == "REQUEST_CHANGES":
+                                existing.status = PRStatus.CHANGES_REQUESTED
                     if sha_changed and existing.status not in (PRStatus.REVIEWING, PRStatus.SMOLVM_VERIFYING):
                         existing.head_sha = incoming.head_sha
+                        existing.github_approved = incoming.github_approved
                         if should_auto_review(existing, repo):
                             existing.status = PRStatus.QUEUED
                             existing.queued_at = utc_now_iso()
@@ -686,5 +704,8 @@ class ProctorWorker:
             github_orgs=gh_orgs,
             counts=self.store.counts_by_status(),
             active_pr=active_pr,
-            extra={"active_run_metrics": active_metrics} if active_metrics else {},
+            extra={
+                "active_run_metrics": active_metrics,
+                "prism_app_configured": prism_app_configured(),
+            },
         )
