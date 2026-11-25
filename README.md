@@ -48,7 +48,7 @@
 
 > For full system architecture, Mermaid workflow diagrams, state machines, SQLite schema, and REST API contracts, see **[DESIGN.md](DESIGN.md)**.
 
-![PR Proctor Mission Control — Live DGX Spark dual-axis Prefill/Decode tok/s graph, Smart Auto-Yield, and streaming Prism PR review](docs/images/mission-control.jpg)
+![PR Proctor Mission Control — Live DGX Spark dual-axis Prefill/Decode tok/s graph, Smart Auto-Yield, and streaming Prism PR review](docs/images/pr-proctor.gif)
 *Live **PR Proctor** Mission Control: dual-axis Prefill &amp; Decode tok/s telemetry (`Linear` / `log()`), Smart Auto-Yield, active-only job stats, and real-time Prism review streaming on a 2-Spark TP cluster.*
 
 ### Key Capabilities
