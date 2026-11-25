@@ -30,7 +30,7 @@
 
 <p>
   <em>
-    Featuring native integration with <a href="https://github.com/mpfaffenberger/prism"><strong>Prism</strong></a> by
+    Built for <a href="https://github.com/mpfaffenberger/prism"><strong>Prism</strong></a> by
     <a href="https://github.com/mpfaffenberger">Michael Pfaffenberger</a> · Part of the
     <a href="https://github.com/tanukura"><strong>Tanukura Bento</strong></a> local-first AI developer platform.
   </em>
@@ -42,7 +42,9 @@
 
 ## Overview
 
-**PR Proctor** is a durable, controllable **local Mission Control** for automated pull request reviews—with native support for [Prism](https://github.com/mpfaffenberger/prism)'s multi-lens static review engine—built for developers running their own inference hardware (**DGX Spark TP clusters**, **LM Studio**, **Ollama**, or any OpenAI-compatible `/v1` server).
+**PR Proctor** is a durable, controllable **local Mission Control** for automated pull request reviews—with first-class, out-of-the-box support for [Prism](https://github.com/mpfaffenberger/prism)'s multi-lens static review engine—built for developers running their own inference hardware (**DGX Spark TP clusters**, **LM Studio**, **Ollama**, or any OpenAI-compatible `/v1` server).
+
+> *Note: PR Proctor is an independent open-source orchestrator by Tanukura and is not officially affiliated with or endorsed by the Prism project. It invokes your local `prism` installation directly while keeping the upstream repo untouched.*
 
 > For full system architecture, Mermaid workflow diagrams, state machines, SQLite schema, and REST API contracts, see **[DESIGN.md](DESIGN.md)**.
 
@@ -77,7 +79,7 @@
 | **Backend & CLI** | Python 3.12+, FastAPI, Uvicorn, Pydantic v2, httpx, Typer, Rich |
 | **Storage** | SQLite (WAL mode) — durable backlog, policies, telemetry & `review_runs` benchmarks |
 | **Frontend** | React 19, TypeScript 5, Tailwind CSS v4, Vite, Lucide Icons |
-| **Native Review Engine** | [Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism) via WSL2 Ubuntu *(extensible engine bridge)* |
+| **Review Engine (Default)** | [Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism) via WSL2 Ubuntu *(extensible engine bridge)* |
 | **Sandbox** | WSL2 Ubuntu `/dev/kvm`, `smolmachines`, `autoreviewer-sandboxd` |
 | **GitHub Auth** | `gh` CLI OS keyring (`gh auth token`) — zero secrets persisted on disk |
 | **Tooling** | `uv`, `bun`, `ruff`, `pytest`, `tsc` |
