@@ -36,10 +36,11 @@ def test_store_backlog_durability_and_crash_recovery(tmp_path: Path) -> None:
     db_file = tmp_path / "state.db"
     store = ProctorStore(db_path=db_file)
 
-    # Defaults start safely OFF and seed Spark + LM Studio + Ollama
+    # Defaults start safely OFF, default posting identity to Prism Bot App, and seed endpoints
     settings = store.get_settings()
     assert settings.enabled is False
     assert settings.auto_yield is True
+    assert settings.posting_mode == PostingMode.PRISM_APP
     assert len(store.list_endpoints()) == 3
 
     pr1 = PRItem(

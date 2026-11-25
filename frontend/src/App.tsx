@@ -269,9 +269,9 @@ export default function App() {
                 }
                 className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2 text-zinc-100"
               >
-                <option value="dashboard_only">Dashboard Only (never post to GitHub automatically)</option>
+                <option value="prism_app">Prism Bot App (default — dedicated GitHub App identity)</option>
                 <option value="user_gh">User Account via gh CLI (local token, zero secrets on disk)</option>
-                <option value="prism_app">Dedicated Prism Bot GitHub App (future webhook/app mode)</option>
+                <option value="dashboard_only">Dashboard Only (local only — never post to GitHub)</option>
               </select>
             </div>
 

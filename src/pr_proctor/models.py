@@ -56,7 +56,7 @@ class ProctorSettings(BaseModel):
     idle_cooldown_s: int = 60
     poll_interval_s: int = 60
     telemetry_interval_s: int = 5
-    posting_mode: PostingMode = PostingMode.DASHBOARD_ONLY
+    posting_mode: PostingMode = PostingMode.PRISM_APP
     include_forks: bool = False
     smolvm_on_blocking: bool = True
     prism_workspace_dir: str = Field(default_factory=default_prism_workspace_dir)

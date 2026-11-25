@@ -181,9 +181,9 @@ sequenceDiagram
 - **Public Safety Defaults:** Newly discovered public non-fork repos default to `watched = true` and `auto_review_bots = true`, with `auto_approve_bots = false`, `auto_approve_all = false`, and `auto_merge_bots = false`. Private repos default to `watched = false`.
 - **Fork Exclusion:** Forked repositories (`is_fork = true`) are never auto-watched, skipped during polling, and hidden by default (`include_forks = false` in Settings).
 - **Posting Identity Modes:**
-  - `dashboard_only` *(default)*: Keeps all verdicts strictly local; visually locks Auto-Approve/Auto-Merge in the UI.
+  - `prism_app` *(default)*: Dedicated Prism GitHub App bot identity (`GITHUB_APP_ID` + private key + `/api/webhook/github`).
   - `user_gh`: Posts via authenticated `gh` CLI. Enforces `allow_approve=False` whenever Auto-Approve is OFF so formal `--approve` never fires unintentionally; automatically falls back to `--comment` on self-authored PRs.
-  - `prism_app`: Reserved hook for future dedicated GitHub App credentials + `/api/webhook/github`.
+  - `dashboard_only`: Keeps all verdicts strictly local; visually locks Auto-Approve/Auto-Merge in the UI.
 
 ### 5.4 Per-PR Model Token/s Tracker (`worker.py`, `db.py`, `Performance.tsx`)
 - `_RunMetricsSampler` runs a 1.5-second probe thread against the active endpoint for the duration of every Prism review.

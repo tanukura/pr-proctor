@@ -416,9 +416,9 @@ export function Repos({
                                     className="rounded-md bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs text-zinc-200 disabled:opacity-40"
                                   >
                                     <option value="">Global default ({modeLabel(globalPostingMode)})</option>
-                                    <option value="dashboard_only">Pin: Dashboard Only (local)</option>
-                                    <option value="user_gh">Pin: User via gh CLI</option>
                                     <option value="prism_app">Pin: Prism Bot App</option>
+                                    <option value="user_gh">Pin: User via gh CLI</option>
+                                    <option value="dashboard_only">Pin: Dashboard Only (local)</option>
                                   </select>
                                   {repo.watched && isDashboardOnly && (
                                     <div className="inline-flex items-center gap-1 text-[10px] text-amber-300/90">
