@@ -13,10 +13,12 @@ from pr_proctor.logging_bus import get_data_dir
 from pr_proctor.models import (
     EndpointConfig,
     EndpointKind,
+    ModelPerfSummary,
     PRItem,
     PRStatus,
     ProctorSettings,
     RepoConfig,
+    ReviewRunMetric,
     TelemetryPoint,
     utc_now_iso,
 )
@@ -103,10 +105,26 @@ class ProctorStore:
                     decode_tps REAL NOT NULL,
                     prefill_tps REAL NOT NULL,
                     memory_active_bytes INTEGER NOT NULL,
-                    status TEXT NOT NULL
+                    status TEXT NOT NULL,
+                    active_pr_id TEXT NOT NULL DEFAULT '',
+                    active_model TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS review_runs (
+                    id TEXT PRIMARY KEY,
+                    pr_id TEXT NOT NULL,
+                    repo_full_name TEXT NOT NULL,
+                    finder_model TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    payload TEXT NOT NULL
                 );
                 """
             )
+            # Safe schema upgrade for existing state.db telemetry_history tables
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(telemetry_history)").fetchall()}
+            if "active_pr_id" not in cols:
+                conn.execute("ALTER TABLE telemetry_history ADD COLUMN active_pr_id TEXT NOT NULL DEFAULT ''")
+            if "active_model" not in cols:
+                conn.execute("ALTER TABLE telemetry_history ADD COLUMN active_model TEXT NOT NULL DEFAULT ''")
             # Seed default settings & endpoints on first run
             cur = conn.execute("SELECT 1 FROM kv WHERE key='settings'")
             if cur.fetchone() is None:
@@ -286,7 +304,7 @@ class ProctorStore:
     def record_telemetry(self, pt: TelemetryPoint, keep_last: int = 240) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO telemetry_history(timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO telemetry_history(timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status, active_pr_id, active_model) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     pt.timestamp,
                     pt.endpoint_id,
@@ -295,6 +313,8 @@ class ProctorStore:
                     pt.prefill_tps,
                     pt.memory_active_bytes,
                     pt.status,
+                    pt.active_pr_id,
+                    pt.active_model,
                 ),
             )
             conn.execute(
@@ -306,13 +326,13 @@ class ProctorStore:
         with self._lock, self._connect() as conn:
             if endpoint_id:
                 rows = conn.execute(
-                    "SELECT timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status "
+                    "SELECT timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status, active_pr_id, active_model "
                     "FROM telemetry_history WHERE endpoint_id=? ORDER BY seq DESC LIMIT ?",
                     (endpoint_id, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status "
+                    "SELECT timestamp, endpoint_id, connections, decode_tps, prefill_tps, memory_active_bytes, status, active_pr_id, active_model "
                     "FROM telemetry_history ORDER BY seq DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
@@ -325,10 +345,77 @@ class ProctorStore:
                     prefill_tps=r["prefill_tps"],
                     memory_active_bytes=r["memory_active_bytes"],
                     status=r["status"],
+                    active_pr_id=r["active_pr_id"],
+                    active_model=r["active_model"],
                 )
                 for r in reversed(rows)
             ]
             return pts
+
+    # --- Per-PR Model Performance & tok/s History ---
+
+    def record_review_run(self, run: ReviewRunMetric) -> ReviewRunMetric:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO review_runs(id, pr_id, repo_full_name, finder_model, finished_at, payload) VALUES(?, ?, ?, ?, ?, ?)",
+                (run.id, run.pr_id, run.repo_full_name, run.finder_model, run.finished_at, run.model_dump_json()),
+            )
+        return run
+
+    def list_review_runs(
+        self,
+        limit: int = 200,
+        model: str | None = None,
+        repo_full_name: str | None = None,
+    ) -> list[ReviewRunMetric]:
+        with self._lock, self._connect() as conn:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if model:
+                clauses.append("finder_model = ?")
+                params.append(model)
+            if repo_full_name:
+                clauses.append("repo_full_name = ?")
+                params.append(repo_full_name)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, min(1000, limit)))
+            rows = conn.execute(
+                f"SELECT payload FROM review_runs {where} ORDER BY finished_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [ReviewRunMetric.model_validate_json(r["payload"]) for r in rows]
+
+    def summarize_model_performance(self) -> list[ModelPerfSummary]:
+        runs = self.list_review_runs(limit=1000)
+        buckets: dict[str, list[ReviewRunMetric]] = {}
+        for r in runs:
+            key = r.finder_model or "unknown"
+            buckets.setdefault(key, []).append(r)
+
+        summaries: list[ModelPerfSummary] = []
+        for model_name, items in buckets.items():
+            dec_vals = [x.avg_decode_tps for x in items if x.avg_decode_tps > 0]
+            pre_vals = [x.avg_prefill_tps for x in items if x.avg_prefill_tps > 0]
+            dur_vals = [x.duration_s for x in items if x.duration_s > 0]
+            summaries.append(
+                ModelPerfSummary(
+                    model=model_name,
+                    runs=len(items),
+                    approved_count=sum(1 for x in items if x.verdict == "APPROVE"),
+                    changes_requested_count=sum(1 for x in items if x.verdict == "REQUEST_CHANGES"),
+                    error_count=sum(1 for x in items if x.verdict in ("ERROR", "CANCELLED")),
+                    avg_decode_tps=round(sum(dec_vals) / len(dec_vals), 1) if dec_vals else 0.0,
+                    peak_decode_tps=round(max((x.peak_decode_tps for x in items), default=0.0), 1),
+                    avg_prefill_tps=round(sum(pre_vals) / len(pre_vals), 1) if pre_vals else 0.0,
+                    peak_prefill_tps=round(max((x.peak_prefill_tps for x in items), default=0.0), 1),
+                    avg_duration_s=round(sum(dur_vals) / len(dur_vals), 1) if dur_vals else 0.0,
+                    total_estimated_decode_tokens=sum(x.estimated_decode_tokens for x in items),
+                    total_estimated_prefill_tokens=sum(x.estimated_prefill_tokens for x in items),
+                    last_run_at=max((x.finished_at for x in items), default=""),
+                )
+            )
+        summaries.sort(key=lambda s: (-s.runs, s.model.lower()))
+        return summaries
 
     def set_meta(self, key: str, value: Any) -> None:
         with self._lock, self._connect() as conn:

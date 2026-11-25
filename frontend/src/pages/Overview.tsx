@@ -64,9 +64,10 @@ export function Overview({
 }: {
   overview: ControlOverview
   onRefresh: () => void
-  onNavigate: (tab: 'prs' | 'repos' | 'models' | 'sandbox') => void
+  onNavigate: (tab: 'prs' | 'repos' | 'models' | 'performance' | 'sandbox') => void
 }) {
   const { settings, auto_yield: ay, endpoints, telemetry_history, sandbox, counts, active_pr } = overview
+  const activeMetrics = overview.extra?.active_run_metrics
   const primary = endpoints.find((e) => e.endpoint_id === ay.primary_endpoint_id) || endpoints[0]
 
   const ayTone =
@@ -204,13 +205,22 @@ export function Overview({
                 Real-time decode/prefill activity driving Smart Auto-Yield ({settings.idle_cooldown_s}s idle cooldown)
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => api.probeAllEndpoints().then(onRefresh)}
-              className="px-2.5 py-1 rounded-lg text-xs border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
-            >
-              Probe Now
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('performance')}
+                className="px-2.5 py-1 rounded-lg text-xs border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 cursor-pointer"
+              >
+                Model t/s History →
+              </button>
+              <button
+                type="button"
+                onClick={() => api.probeAllEndpoints().then(onRefresh)}
+                className="px-2.5 py-1 rounded-lg text-xs border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+              >
+                Probe Now
+              </button>
+            </div>
           </div>
           <Sparkline points={telemetry_history} />
         </div>
@@ -239,6 +249,12 @@ export function Overview({
               <div className="text-xs text-zinc-400">
                 by @{active_pr.author} · started {formatRelative(active_pr.started_at)}
               </div>
+              {activeMetrics && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <StatusPill tone="cyan">{activeMetrics.avg_decode_tps} avg t/s</StatusPill>
+                  <StatusPill tone="emerald">{activeMetrics.peak_decode_tps} peak t/s</StatusPill>
+                </div>
+              )}
               <pre className="mt-1 flex-1 max-h-36 overflow-y-auto rounded-lg bg-black/60 border border-zinc-800 p-2 font-mono text-[10px] text-zinc-300 whitespace-pre-wrap">
                 {active_pr.review_logs || 'Waiting for Prism output...'}
               </pre>

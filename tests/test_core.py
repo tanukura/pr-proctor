@@ -25,9 +25,11 @@ from pr_proctor.models import (
     PRStatus,
     ProctorSettings,
     RepoConfig,
+    ReviewRunMetric,
 )
 from pr_proctor.prism_bridge import parse_prism_output, sync_prism_config, windows_to_wsl_path
 from pr_proctor.telemetry import AutoYieldController
+from pr_proctor.worker import _RunMetricsSampler
 
 
 def test_store_backlog_durability_and_crash_recovery(tmp_path: Path) -> None:
@@ -284,3 +286,76 @@ def test_fastapi_endpoints_smoke(tmp_path: Path) -> None:
 
     sk = client.post("/api/prs/tanukura/model-mapper/9/skip").json()
     assert sk["status"] == "skipped"
+
+
+def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
+    sampler = _RunMetricsSampler(pr_id="tanukura/model-mapper#1", model="DeepSeek-V4.1-Flash-1017")
+    sampler.add_sample(
+        EndpointTelemetry(
+            endpoint_id="ep_spark_tp",
+            name="Spark",
+            kind=EndpointKind.SPARK,
+            online=True,
+            decode_tps=40.0,
+            prefill_tps=320.0,
+            memory_active_bytes=100_000_000_000,
+        ),
+        now_mono=10.0,
+    )
+    sampler.add_sample(
+        EndpointTelemetry(
+            endpoint_id="ep_spark_tp",
+            name="Spark",
+            kind=EndpointKind.SPARK,
+            online=True,
+            decode_tps=60.0,
+            prefill_tps=480.0,
+            memory_active_bytes=112_000_000_000,
+        ),
+        now_mono=15.0,
+    )
+    snap = sampler.snapshot()
+    assert snap["avg_decode_tps"] == 50.0
+    assert snap["peak_decode_tps"] == 60.0
+    assert snap["avg_prefill_tps"] == 400.0
+    assert snap["peak_vram_bytes"] == 112_000_000_000
+    assert snap["estimated_decode_tokens"] == 300  # 60 t/s * 5s
+
+    store = ProctorStore(db_path=tmp_path / "metrics.db")
+    store.record_review_run(
+        ReviewRunMetric(
+            id="run_test1",
+            pr_id="tanukura/model-mapper#1",
+            repo_full_name="tanukura/model-mapper",
+            pr_number=1,
+            pr_title="Bump actions/checkout",
+            finder_model="DeepSeek-V4.1-Flash-1017",
+            checker_model="DeepSeek-V4.1-Flash-1017",
+            verdict="APPROVE",
+            duration_s=38.2,
+            avg_decode_tps=snap["avg_decode_tps"],
+            peak_decode_tps=snap["peak_decode_tps"],
+            avg_prefill_tps=snap["avg_prefill_tps"],
+            peak_prefill_tps=snap["peak_prefill_tps"],
+            peak_vram_bytes=snap["peak_vram_bytes"],
+            estimated_decode_tokens=snap["estimated_decode_tokens"],
+            llm_requests=14,
+            tool_calls=20,
+            sample_count=2,
+        )
+    )
+
+    app = create_app(store=store, start_worker=False)
+    client = TestClient(app)
+
+    res = client.get("/api/metrics/runs").json()
+    assert len(res["runs"]) == 1
+    assert res["runs"][0]["pr_id"] == "tanukura/model-mapper#1"
+    assert res["by_model"][0]["model"] == "DeepSeek-V4.1-Flash-1017"
+    assert res["by_model"][0]["avg_decode_tps"] == 50.0
+    assert res["by_model"][0]["approved_count"] == 1
+
+    csv_resp = client.get("/api/metrics/export.csv")
+    assert csv_resp.status_code == 200
+    assert "tanukura/model-mapper#1" in csv_resp.text
+    assert "DeepSeek-V4.1-Flash-1017" in csv_resp.text

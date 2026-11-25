@@ -109,6 +109,52 @@ class TelemetryPoint(BaseModel):
     prefill_tps: float = 0.0
     memory_active_bytes: int = 0
     status: str = "idle"
+    active_pr_id: str = ""
+    active_model: str = ""
+
+
+class ReviewRunMetric(BaseModel):
+    id: str
+    pr_id: str
+    repo_full_name: str
+    pr_number: int
+    pr_title: str = ""
+    finder_endpoint_id: str = ""
+    finder_model: str = ""
+    checker_endpoint_id: str = ""
+    checker_model: str = ""
+    verdict: str = ""
+    blocking_count: int = 0
+    advisory_count: int = 0
+    duration_s: float = 0.0
+    avg_decode_tps: float = 0.0
+    peak_decode_tps: float = 0.0
+    avg_prefill_tps: float = 0.0
+    peak_prefill_tps: float = 0.0
+    peak_vram_bytes: int = 0
+    estimated_decode_tokens: int = 0
+    estimated_prefill_tokens: int = 0
+    llm_requests: int = 0
+    tool_calls: int = 0
+    sample_count: int = 0
+    started_at: str = ""
+    finished_at: str = Field(default_factory=utc_now_iso)
+
+
+class ModelPerfSummary(BaseModel):
+    model: str
+    runs: int = 0
+    approved_count: int = 0
+    changes_requested_count: int = 0
+    error_count: int = 0
+    avg_decode_tps: float = 0.0
+    peak_decode_tps: float = 0.0
+    avg_prefill_tps: float = 0.0
+    peak_prefill_tps: float = 0.0
+    avg_duration_s: float = 0.0
+    total_estimated_decode_tokens: int = 0
+    total_estimated_prefill_tokens: int = 0
+    last_run_at: str = ""
 
 
 class RepoConfig(BaseModel):

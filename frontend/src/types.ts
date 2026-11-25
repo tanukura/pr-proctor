@@ -72,6 +72,65 @@ export interface TelemetryPoint {
   prefill_tps: number
   memory_active_bytes: number
   status: string
+  active_pr_id: string
+  active_model: string
+}
+
+export interface ReviewRunMetric {
+  id: string
+  pr_id: string
+  repo_full_name: string
+  pr_number: number
+  pr_title: string
+  finder_endpoint_id: string
+  finder_model: string
+  checker_endpoint_id: string
+  checker_model: string
+  verdict: string
+  blocking_count: number
+  advisory_count: number
+  duration_s: number
+  avg_decode_tps: number
+  peak_decode_tps: number
+  avg_prefill_tps: number
+  peak_prefill_tps: number
+  peak_vram_bytes: number
+  estimated_decode_tokens: number
+  estimated_prefill_tokens: number
+  llm_requests: number
+  tool_calls: number
+  sample_count: number
+  started_at: string
+  finished_at: string
+}
+
+export interface ModelPerfSummary {
+  model: string
+  runs: number
+  approved_count: number
+  changes_requested_count: number
+  error_count: number
+  avg_decode_tps: number
+  peak_decode_tps: number
+  avg_prefill_tps: number
+  peak_prefill_tps: number
+  avg_duration_s: number
+  total_estimated_decode_tokens: number
+  total_estimated_prefill_tokens: number
+  last_run_at: string
+}
+
+export interface ActiveRunMetrics {
+  pr_id: string
+  model: string
+  avg_decode_tps: number
+  peak_decode_tps: number
+  avg_prefill_tps: number
+  peak_prefill_tps: number
+  peak_vram_bytes: number
+  estimated_decode_tokens: number
+  estimated_prefill_tokens: number
+  sample_count: number
 }
 
 export interface RepoConfig {
@@ -166,4 +225,7 @@ export interface ControlOverview {
   github_orgs: string[]
   counts: Record<string, number>
   active_pr: PRItem | null
+  extra?: {
+    active_run_metrics?: ActiveRunMetrics | null
+  }
 }

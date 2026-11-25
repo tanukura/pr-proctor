@@ -3,9 +3,11 @@ import type {
   EndpointConfig,
   EndpointTelemetry,
   LogEntry,
+  ModelPerfSummary,
   PRItem,
   ProctorSettings,
   RepoConfig,
+  ReviewRunMetric,
   SandboxStatus,
 } from '../types'
 
@@ -84,6 +86,17 @@ export const api = {
   sandboxStatus: () => req<SandboxStatus>('/api/sandbox/status'),
   sandboxStart: () => req<SandboxStatus>('/api/sandbox/start', { method: 'POST' }),
   sandboxStop: () => req<SandboxStatus>('/api/sandbox/stop', { method: 'POST' }),
+
+  getMetricRuns: (params?: { model?: string; repo?: string; limit?: number }) => {
+    const q = new URLSearchParams()
+    if (params?.model) q.set('model', params.model)
+    if (params?.repo) q.set('repo', params.repo)
+    if (params?.limit) q.set('limit', String(params.limit))
+    const qs = q.toString()
+    return req<{ runs: ReviewRunMetric[]; by_model: ModelPerfSummary[] }>(
+      `/api/metrics/runs${qs ? `?${qs}` : ''}`,
+    )
+  },
 
   getLogs: (sinceId = 0, level = 'ALL') =>
     req<{ entries: LogEntry[]; last_id: number; verbose: boolean; log_file: string }>(

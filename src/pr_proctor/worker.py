@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from typing import Any
 
 from pr_proctor.db import ProctorStore
@@ -28,6 +29,7 @@ from pr_proctor.models import (
     PRItem,
     PRStatus,
     RepoConfig,
+    ReviewRunMetric,
     SandboxStatus,
     TelemetryPoint,
     utc_now_iso,
@@ -37,6 +39,58 @@ from pr_proctor.sandbox import inspect_sandbox, run_pr_in_sandbox, start_sandbox
 from pr_proctor.telemetry import AutoYieldController, probe_endpoint
 
 log = get_logger("worker")
+
+
+class _RunMetricsSampler:
+    """Samples live tok/s & VRAM from the active LLM endpoint while a Prism PR review runs."""
+
+    def __init__(self, pr_id: str, model: str) -> None:
+        self.pr_id = pr_id
+        self.model = model
+        self._lock = threading.Lock()
+        self._last_mono: float | None = None
+        self.decode_samples: list[float] = []
+        self.prefill_samples: list[float] = []
+        self.peak_decode: float = 0.0
+        self.peak_prefill: float = 0.0
+        self.peak_vram: int = 0
+        self.est_decode_tokens: float = 0.0
+        self.est_prefill_tokens: float = 0.0
+        self.sample_count: int = 0
+
+    def add_sample(self, tel: EndpointTelemetry, now_mono: float | None = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            dt = 0.0 if self._last_mono is None else max(0.0, min(15.0, now - self._last_mono))
+            self._last_mono = now
+            self.sample_count += 1
+            if tel.decode_tps > 0.1:
+                self.decode_samples.append(tel.decode_tps)
+                self.peak_decode = max(self.peak_decode, tel.decode_tps)
+                self.est_decode_tokens += tel.decode_tps * dt
+            if tel.prefill_tps > 0.1:
+                self.prefill_samples.append(tel.prefill_tps)
+                self.peak_prefill = max(self.peak_prefill, tel.prefill_tps)
+                self.est_prefill_tokens += tel.prefill_tps * dt
+            if tel.memory_active_bytes > self.peak_vram:
+                self.peak_vram = tel.memory_active_bytes
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            avg_dec = round(sum(self.decode_samples) / len(self.decode_samples), 1) if self.decode_samples else 0.0
+            avg_pre = round(sum(self.prefill_samples) / len(self.prefill_samples), 1) if self.prefill_samples else 0.0
+            return {
+                "pr_id": self.pr_id,
+                "model": self.model,
+                "avg_decode_tps": avg_dec,
+                "peak_decode_tps": round(self.peak_decode, 1),
+                "avg_prefill_tps": avg_pre,
+                "peak_prefill_tps": round(self.peak_prefill, 1),
+                "peak_vram_bytes": self.peak_vram,
+                "estimated_decode_tokens": int(round(self.est_decode_tokens)),
+                "estimated_prefill_tokens": int(round(self.est_prefill_tokens)),
+                "sample_count": self.sample_count,
+            }
 
 
 class ProctorWorker:
@@ -52,6 +106,7 @@ class ProctorWorker:
         self._dispatch_thread: threading.Thread | None = None
         self._active_review_thread: threading.Thread | None = None
         self._active_pr_id: str | None = None
+        self._active_sampler: _RunMetricsSampler | None = None
         self._cancel_event: threading.Event | None = None
 
         self._latest_telemetry: dict[str, EndpointTelemetry] = {}
@@ -146,6 +201,8 @@ class ProctorWorker:
                 self._latest_telemetry[ep.id] = tel
             if ep.is_primary_yield_source:
                 primary_tel = tel
+                with self._lock:
+                    act_pr = self._active_pr_id or ""
                 self.store.record_telemetry(
                     TelemetryPoint(
                         timestamp=tel.checked_at,
@@ -155,6 +212,8 @@ class ProctorWorker:
                         prefill_tps=tel.prefill_tps,
                         memory_active_bytes=tel.memory_active_bytes,
                         status=tel.status,
+                        active_pr_id=act_pr,
+                        active_model=tel.active_model or settings.finder_model,
                     )
                 )
 
@@ -353,14 +412,80 @@ class ProctorWorker:
                         cur.review_logs = "\n".join(log_buf[-400:])
                         self.store.upsert_pr(cur)
 
-            result = run_prism_review(
-                pr_ref=pr.id,
-                settings=settings,
-                finder_ep=finder_ep,
-                checker_ep=checker_ep,
-                github_token=token,
-                on_log=_on_line,
-                cancel_event=cancel_ev,
+            sampler = _RunMetricsSampler(pr_id=pr.id, model=settings.finder_model)
+            with self._lock:
+                self._active_sampler = sampler
+            sampler_stop = threading.Event()
+            sample_ep = finder_ep or checker_ep
+
+            def _sample_loop() -> None:
+                while not sampler_stop.is_set() and not self._stop_event.is_set():
+                    if sample_ep and sample_ep.enabled:
+                        try:
+                            tel = probe_endpoint(sample_ep, timeout=2.0)
+                            sampler.add_sample(tel)
+                            with self._lock:
+                                self._latest_telemetry[sample_ep.id] = tel
+                        except Exception:
+                            pass
+                    sampler_stop.wait(timeout=1.5)
+
+            t_sampler = threading.Thread(target=_sample_loop, name=f"tps-sampler-{pr.id}", daemon=True)
+            t_sampler.start()
+
+            try:
+                result = run_prism_review(
+                    pr_ref=pr.id,
+                    settings=settings,
+                    finder_ep=finder_ep,
+                    checker_ep=checker_ep,
+                    github_token=token,
+                    on_log=_on_line,
+                    cancel_event=cancel_ev,
+                )
+            finally:
+                sampler_stop.set()
+                t_sampler.join(timeout=2.0)
+
+            snap = sampler.snapshot()
+            finished_iso = utc_now_iso()
+            self.store.record_review_run(
+                ReviewRunMetric(
+                    id=f"run_{uuid.uuid4().hex[:12]}",
+                    pr_id=pr.id,
+                    repo_full_name=pr.repo_full_name,
+                    pr_number=pr.number,
+                    pr_title=pr.title,
+                    finder_endpoint_id=settings.finder_endpoint_id,
+                    finder_model=settings.finder_model,
+                    checker_endpoint_id=settings.checker_endpoint_id,
+                    checker_model=settings.checker_model,
+                    verdict=result.verdict,
+                    blocking_count=result.blocking_count,
+                    advisory_count=result.advisory_count,
+                    duration_s=result.duration_s,
+                    avg_decode_tps=snap["avg_decode_tps"],
+                    peak_decode_tps=snap["peak_decode_tps"],
+                    avg_prefill_tps=snap["avg_prefill_tps"],
+                    peak_prefill_tps=snap["peak_prefill_tps"],
+                    peak_vram_bytes=snap["peak_vram_bytes"],
+                    estimated_decode_tokens=snap["estimated_decode_tokens"],
+                    estimated_prefill_tokens=snap["estimated_prefill_tokens"],
+                    llm_requests=result.llm_requests,
+                    tool_calls=result.tool_calls,
+                    sample_count=snap["sample_count"],
+                    started_at=pr.started_at,
+                    finished_at=finished_iso,
+                )
+            )
+            log.info(
+                "Recorded perf metrics for %s (%s): avg=%.1f t/s, peak=%.1f t/s, prefill=%.1f t/s, ~%d tok",
+                pr.id,
+                settings.finder_model,
+                snap["avg_decode_tps"],
+                snap["peak_decode_tps"],
+                snap["avg_prefill_tps"],
+                snap["estimated_decode_tokens"],
             )
 
             pr = self.store.get_pr(pr_id) or pr
@@ -433,6 +558,7 @@ class ProctorWorker:
         finally:
             with self._lock:
                 self._active_pr_id = None
+                self._active_sampler = None
                 self._cancel_event = None
 
     # --- Sandbox ---
@@ -541,6 +667,7 @@ class ProctorWorker:
             sb = self._latest_sandbox
             gh_user = self._github_user
             gh_orgs = list(self._github_orgs)
+            active_metrics = self._active_sampler.snapshot() if self._active_sampler else None
 
         history = self.store.get_telemetry_history(endpoint_id=primary_id or None, limit=90)
         return ControlOverview(
@@ -553,4 +680,5 @@ class ProctorWorker:
             github_orgs=gh_orgs,
             counts=self.store.counts_by_status(),
             active_pr=active_pr,
+            extra={"active_run_metrics": active_metrics} if active_metrics else {},
         )

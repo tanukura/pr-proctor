@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import csv
+import io
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -286,6 +288,83 @@ def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> 
     ) -> dict[str, Any]:
         body = await request.json()
         return worker.handle_webhook_event(x_github_event, body if isinstance(body, dict) else {})
+
+    # --- Model Performance & Token/s Analytics ---
+
+    @app.get("/api/metrics/runs")
+    def list_metric_runs(
+        limit: int = Query(default=200, ge=1, le=1000),
+        model: str | None = Query(default=None),
+        repo: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        runs = db.list_review_runs(limit=limit, model=model or None, repo_full_name=repo or None)
+        by_model = db.summarize_model_performance()
+        return {
+            "runs": [r.model_dump() for r in runs],
+            "by_model": [m.model_dump() for m in by_model],
+        }
+
+    @app.get("/api/metrics/export.csv")
+    def export_metrics_csv() -> PlainTextResponse:
+        runs = db.list_review_runs(limit=1000)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "finished_at",
+                "pr_id",
+                "repo",
+                "pr_number",
+                "pr_title",
+                "finder_model",
+                "checker_model",
+                "verdict",
+                "blocking_count",
+                "advisory_count",
+                "duration_s",
+                "avg_decode_tps",
+                "peak_decode_tps",
+                "avg_prefill_tps",
+                "peak_prefill_tps",
+                "peak_vram_bytes",
+                "estimated_decode_tokens",
+                "estimated_prefill_tokens",
+                "llm_requests",
+                "tool_calls",
+                "sample_count",
+            ]
+        )
+        for r in runs:
+            writer.writerow(
+                [
+                    r.finished_at,
+                    r.pr_id,
+                    r.repo_full_name,
+                    r.pr_number,
+                    r.pr_title,
+                    r.finder_model,
+                    r.checker_model,
+                    r.verdict,
+                    r.blocking_count,
+                    r.advisory_count,
+                    r.duration_s,
+                    r.avg_decode_tps,
+                    r.peak_decode_tps,
+                    r.avg_prefill_tps,
+                    r.peak_prefill_tps,
+                    r.peak_vram_bytes,
+                    r.estimated_decode_tokens,
+                    r.estimated_prefill_tokens,
+                    r.llm_requests,
+                    r.tool_calls,
+                    r.sample_count,
+                ]
+            )
+        return PlainTextResponse(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="pr-proctor-metrics.csv"'},
+        )
 
     # --- Logs ---
 

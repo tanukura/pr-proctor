@@ -31,6 +31,8 @@ class PrismReviewResult:
     raw_logs: str
     exit_code: int
     duration_s: float
+    llm_requests: int = 0
+    tool_calls: int = 0
 
 
 def windows_to_wsl_path(win_path: str) -> str:
@@ -133,6 +135,10 @@ def parse_prism_output(stdout: str, stderr: str, exit_code: int, duration_s: flo
     else:
         summary = first_summary or f"Review failed (exit {exit_code})"
 
+    # Parse LLM request / tool call counts emitted by Prism lens summaries (e.g. "14 requests, 20 tool calls")
+    llm_requests = sum(int(m) for m in re.findall(r"(\d+)\s+requests?\b", combined, re.IGNORECASE))
+    tool_calls = sum(int(m) for m in re.findall(r"(\d+)\s+tool\s*calls?\b", combined, re.IGNORECASE))
+
     return PrismReviewResult(
         verdict=verdict,
         blocking_count=blocking,
@@ -142,6 +148,8 @@ def parse_prism_output(stdout: str, stderr: str, exit_code: int, duration_s: flo
         raw_logs=combined[-40000:],
         exit_code=exit_code,
         duration_s=round(duration_s, 1),
+        llm_requests=llm_requests,
+        tool_calls=tool_calls,
     )
 
 

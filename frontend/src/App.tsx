@@ -4,6 +4,7 @@ import {
   Box,
   Cpu,
   FolderGit2,
+  Gauge,
   GitPullRequest,
   Power,
   Settings,
@@ -15,12 +16,13 @@ import { LogDrawer } from './components/LogDrawer'
 import { ModalOverlay, StatusPill, ToggleSwitch } from './components/Shared'
 import { Models } from './pages/Models'
 import { Overview } from './pages/Overview'
+import { Performance } from './pages/Performance'
 import { PullRequests } from './pages/PullRequests'
 import { Repos } from './pages/Repos'
 import { Sandbox } from './pages/Sandbox'
 import type { ControlOverview, PostingMode, ProctorSettings } from './types'
 
-type NavTab = 'overview' | 'prs' | 'repos' | 'models' | 'sandbox'
+type NavTab = 'overview' | 'prs' | 'repos' | 'models' | 'performance' | 'sandbox'
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('overview')
@@ -79,6 +81,7 @@ export default function App() {
     { id: 'prs', label: 'Pull Requests', icon: GitPullRequest, badge: overview?.counts.queued || undefined },
     { id: 'repos', label: 'Repos & Rules', icon: FolderGit2 },
     { id: 'models', label: 'Models & Sparks', icon: Cpu },
+    { id: 'performance', label: 'Performance', icon: Gauge },
     { id: 'sandbox', label: 'SmolVM Sandbox', icon: Box },
   ]
 
@@ -232,6 +235,9 @@ export default function App() {
             )}
             {tab === 'models' && (
               <Models settings={overview.settings} telemetry={overview.endpoints} onGlobalRefresh={refresh} />
+            )}
+            {tab === 'performance' && (
+              <Performance activeRunMetrics={overview.extra?.active_run_metrics} />
             )}
             {tab === 'sandbox' && (
               <Sandbox sandbox={overview.sandbox} settings={overview.settings} onGlobalRefresh={refresh} />
