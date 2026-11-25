@@ -24,7 +24,7 @@
 2. **Durable Local State:** SQLite in `WAL` mode (`%APPDATA%\pr-proctor\state.db` on Windows, `~/.local/share/pr-proctor/state.db` on Linux/macOS) with automatic crash recovery and forward-compatible schema migrations.
 3. **Zero Upstream Drift:** Upstream **[Prism (`mpfaffenberger/prism`)](https://github.com/mpfaffenberger/prism)** lives in its own untouched checkout. PR Proctor communicates solely via operator-owned config (`data/prism.json`), environment variables, and the `data/run-review.sh` WSL2 entrypoint.
 4. **Zero Secrets on Disk:** GitHub tokens are resolved dynamically at runtime via `GITHUB_TOKEN` or `gh auth token` (OS keyring). LLM endpoint credentials store only an optional environment variable name (`api_key_env`).
-5. **Inter-App Composability:** Every Bento app exposes clean local JSON REST endpoints (`/api/overview`, `/api/metrics/runs`, `/api/toggle`) so CLI tools, agent skills (like `code-puppy`'s `prism-sandbox-review`), and sibling Bento apps can coordinate without tight coupling.
+5. **Platform Interoperability:** Built to plug into Tanukura's unifying **Bento** platform layer so CLI tools, agent workflows (like `code-puppy`'s `prism-sandbox-review`), and sibling Bento apps can discover and coordinate with each other natively.
 
 ---
 

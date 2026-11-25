@@ -60,13 +60,13 @@
 
 ## Tanukura · Bento Platform (`v0.0.1`)
 
-**Bento** is the first suite of modular, local-first AI developer tools by **[Tanukura](https://github.com/tanukura)**. Every Bento tool shares the same core framework (**FastAPI + SQLite WAL + React 19 + TypeScript + Tailwind CSS v4 + `uv` + `bun`**) and clean local HTTP APIs so each tool works standalone *and* communicates seamlessly across the platform:
+**Bento** is the first suite of modular, local-first AI developer tools by **[Tanukura](https://github.com/tanukura)**. Each Bento tool is designed to work great on its own while plugging into Tanukura's own unifying platform layer—so every product in the suite can discover, coordinate, and communicate seamlessly with the others:
 
 | Bento Tool | Role | Platform Synergy |
 | :--- | :--- | :--- |
 | **[`model-mapper`](https://github.com/tanukura/model-mapper)** | Zero-copy central Model Vault (Hard Links / Junctions), SHA-256 verification & visual Node Map for 25+ local AI apps. | Curates and verifies the exact local weights served to your inference endpoints. |
-| **`pr-proctor`** *(this repo)* | Mission Control for Prism PR reviews, DGX Spark Auto-Yield, SmolVM isolation & per-PR tok/s benchmarking. | Monitors live GPU clusters, tracks real-world tok/s per model, and exposes local REST APIs for agentic tools (`code-puppy`). |
-| *Upcoming Bento Boxes* | Expanding the Tanukura local AI developer platform on the same unified stack. | Shared local REST/event conventions and consistent UI architecture. |
+| **`pr-proctor`** *(this repo)* | Mission Control for Prism PR reviews, DGX Spark Auto-Yield, SmolVM isolation & per-PR tok/s benchmarking. | Monitors live GPU clusters, tracks real-world tok/s per model, and exposes local endpoints for agentic tools (`code-puppy`). |
+| *Upcoming Bento Boxes* | Expanding the Tanukura local AI developer platform with new specialized tools. | Interoperates natively across the Tanukura Bento platform layer. |
 
 ---
 
