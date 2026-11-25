@@ -31,7 +31,7 @@ def _launch_server(host: str, port: int, open_browser: bool) -> None:
             webbrowser.open(url)
         threading.Thread(target=_open, daemon=True).start()
 
-    fastapi_app = create_app(start_worker=True)
+    fastapi_app = create_app(start_worker=True, host=host, port=port, register_bento=True)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
 
 

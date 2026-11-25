@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from pr_proctor import __version__
+from pr_proctor.bento_bridge import DEFAULT_BENTO_PORT, PrProctorBentoRuntime
 from pr_proctor.db import ProctorStore
 from pr_proctor.github_bridge import (
     approve_pr_on_github,
@@ -46,17 +47,32 @@ class MergePayload(BaseModel):
     method: str = "squash"
 
 
-def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> FastAPI:
+def create_app(
+    store: ProctorStore | None = None,
+    start_worker: bool = True,
+    host: str = "127.0.0.1",
+    port: int = DEFAULT_BENTO_PORT,
+    register_bento: bool = False,
+    bento_registry: Any | None = None,
+    bento_event_bus: Any | None = None,
+) -> FastAPI:
     setup_logging(verbose=True)
     db = store or ProctorStore()
-    worker = ProctorWorker(db)
+    bento = PrProctorBentoRuntime(
+        host=host,
+        port=port,
+        registry=bento_registry,
+        event_bus=bento_event_bus,
+    )
+    worker = ProctorWorker(db, bento=bento)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(app_inst: FastAPI):
         if start_worker:
             worker.start()
         try:
-            yield
+            async with bento.lifespan_context(app_inst, register=register_bento):
+                yield
         finally:
             if start_worker:
                 worker.stop()
@@ -64,6 +80,8 @@ def create_app(store: ProctorStore | None = None, start_worker: bool = True) -> 
     app = FastAPI(title="PR Proctor", version=__version__, lifespan=lifespan)
     app.state.store = db
     app.state.worker = worker
+    app.state.bento = bento
+    bento.mount(app)
 
     app.add_middleware(
         CORSMiddleware,

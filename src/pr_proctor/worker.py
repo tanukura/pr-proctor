@@ -97,11 +97,13 @@ class _RunMetricsSampler:
 class ProctorWorker:
     """Single-process supervisor coordinating telemetry, GitHub polling, and serial Prism dispatch."""
 
-    def __init__(self, store: ProctorStore) -> None:
+    def __init__(self, store: ProctorStore, bento: Any | None = None) -> None:
         self.store = store
+        self.bento = bento
         self.yield_ctrl = AutoYieldController()
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
+        self._last_cluster_busy: bool | None = None
 
         self._telemetry_thread: threading.Thread | None = None
         self._dispatch_thread: threading.Thread | None = None
@@ -224,10 +226,31 @@ class ProctorWorker:
 
         with self._lock:
             prism_jobs = 1 if self._active_pr_id else 0
-            self._latest_auto_yield = self.yield_ctrl.evaluate(
+            ay = self.yield_ctrl.evaluate(
                 settings=settings,
                 primary_telemetry=primary_tel,
                 prism_active_jobs=prism_jobs,
+            )
+            self._latest_auto_yield = ay
+            is_busy = bool(
+                ay.state == "yielding_busy"
+                or (primary_tel is not None and primary_tel.online and primary_tel.connections > 0)
+            )
+            prev_busy = self._last_cluster_busy
+            self._last_cluster_busy = is_busy
+
+        if self.bento is not None and primary_tel is not None and primary_tel.online and prev_busy != is_busy:
+            topic = "cluster.busy" if is_busy else "cluster.idle"
+            self.bento.publish(
+                topic,
+                {
+                    "endpoint_id": primary_tel.endpoint_id,
+                    "endpoint_name": primary_tel.name,
+                    "connections": primary_tel.connections,
+                    "decode_tps": primary_tel.decode_tps,
+                    "active_model": primary_tel.active_model or settings.finder_model,
+                    "auto_yield_state": ay.state,
+                },
             )
         return results
 
@@ -526,6 +549,22 @@ class ProctorWorker:
                 finished_at=finished_iso,
             )
             self.store.record_review_run(run_metric)
+            if self.bento is not None:
+                self.bento.publish(
+                    "benchmark.recorded",
+                    {
+                        "run_id": run_metric.id,
+                        "pr_id": pr.id,
+                        "model": settings.finder_model,
+                        "checker_model": settings.checker_model,
+                        "avg_decode_tps": snap["avg_decode_tps"],
+                        "peak_decode_tps": snap["peak_decode_tps"],
+                        "avg_prefill_tps": snap["avg_prefill_tps"],
+                        "peak_prefill_tps": snap["peak_prefill_tps"],
+                        "peak_vram_bytes": snap["peak_vram_bytes"],
+                        "duration_s": result.duration_s,
+                    },
+                )
             log.info(
                 "Recorded perf metrics for %s (%s): avg=%.1f t/s, peak=%.1f t/s, prefill=%.1f t/s, ~%d tok",
                 pr.id,
@@ -558,6 +597,22 @@ class ProctorWorker:
                 pr.status = PRStatus.ERROR
 
             self.store.upsert_pr(pr)
+            if self.bento is not None and result.verdict != "CANCELLED":
+                self.bento.publish(
+                    "pr.reviewed",
+                    {
+                        "pr_id": pr.id,
+                        "repo_full_name": pr.repo_full_name,
+                        "pr_number": pr.number,
+                        "verdict": result.verdict,
+                        "blocking_count": result.blocking_count,
+                        "advisory_count": result.advisory_count,
+                        "duration_s": result.duration_s,
+                        "finder_model": settings.finder_model,
+                        "checker_model": settings.checker_model,
+                        "summary": result.summary,
+                    },
+                )
 
             # Optional automatic SmolVM verification when P0/P1 blocking issues found
             if (
@@ -740,5 +795,7 @@ class ProctorWorker:
                 "active_run_metrics": active_metrics,
                 "latest_run": latest_run,
                 "prism_app_configured": prism_app_configured(),
+                "bento_peers": self.bento.discover_peers() if self.bento is not None else [],
+                "bento_verified_models_count": len(self.bento.verified_models) if self.bento is not None else 0,
             },
         )
