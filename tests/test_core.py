@@ -12,13 +12,16 @@ from pr_proctor.db import ProctorStore
 from pr_proctor.github_bridge import (
     _extract_github_review_state,
     classify_author,
+    compute_pr_workflow,
     default_repo_config,
+    poll_outgoing_prs,
     resolve_posting_mode,
     should_auto_approve,
     should_auto_merge,
     should_auto_review,
 )
 from pr_proctor.models import (
+    AutoYieldState,
     EndpointKind,
     EndpointTelemetry,
     PostingMode,
@@ -438,3 +441,265 @@ def test_review_run_metrics_and_csv_export(tmp_path: Path) -> None:
     assert hydrated["github_posted"] is True
     assert hydrated["imported_verdict"] == "APPROVE"
     assert "prism[bot]" in hydrated["github_posted_as"]
+
+
+def test_outgoing_external_prs_discovery_and_workflow_stages(monkeypatch) -> None:
+    def fake_run_gh(args: list[str], timeout: float = 20.0, stdin_text: str | None = None) -> tuple[int, str, str]:
+        if args[:2] == ["search", "prs"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "number": 10,
+                            "title": "Internal org PR should be skipped by outgoing poller",
+                            "state": "open",
+                            "isDraft": False,
+                            "url": "https://github.com/tanukura/model-mapper/pull/10",
+                            "updatedAt": "2026-11-25T10:00:00Z",
+                            "repository": {"name": "model-mapper", "nameWithOwner": "tanukura/model-mapper"},
+                        },
+                        {
+                            "number": 42,
+                            "title": "fix: guard Windows proactor transport cleanup",
+                            "state": "open",
+                            "isDraft": False,
+                            "url": "https://github.com/upstream-org/example-agent/pull/42",
+                            "updatedAt": "2026-11-25T11:00:00Z",
+                            "repository": {"name": "example-agent", "nameWithOwner": "upstream-org/example-agent"},
+                        },
+                        {
+                            "number": 99,
+                            "title": "fix: handle connection reset in client",
+                            "state": "closed",
+                            "isDraft": False,
+                            "url": "https://github.com/upstream-lib/sdk/pull/99",
+                            "updatedAt": "2026-11-25T09:00:00Z",
+                            "repository": {"name": "sdk", "nameWithOwner": "upstream-lib/sdk"},
+                        },
+                    ]
+                ),
+                "",
+            )
+        if args[:3] == ["pr", "view", "42"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 42,
+                        "title": "fix: guard Windows proactor transport cleanup",
+                        "state": "OPEN",
+                        "author": {"login": "maintainer"},
+                        "isDraft": False,
+                        "headRefOid": "deadbeef1234",
+                        "baseRefName": "main",
+                        "headRefName": "fix/proactor-cleanup",
+                        "url": "https://github.com/upstream-org/example-agent/pull/42",
+                        "reviewDecision": "CHANGES_REQUESTED",
+                        "statusCheckRollup": [
+                            {
+                                "name": "test (windows-latest)",
+                                "status": "COMPLETED",
+                                "conclusion": "SUCCESS",
+                                "detailsUrl": "https://github.com/upstream-org/example-agent/runs/1",
+                            },
+                            {
+                                "name": "autoreviewer",
+                                "status": "COMPLETED",
+                                "conclusion": "FAILURE",
+                                "detailsUrl": "https://github.com/upstream-org/example-agent/runs/2",
+                            },
+                        ],
+                        "reviews": [
+                            {
+                                "state": "CHANGES_REQUESTED",
+                                "submittedAt": "2026-11-25T11:05:00Z",
+                                "author": {"login": "reviewer-bot[bot]", "is_bot": True},
+                                "body": "Found 1 blocking issue.\n<!-- autoreviewer:state REQUEST_CHANGES -->",
+                            }
+                        ],
+                        "comments": [],
+                    }
+                ),
+                "",
+            )
+        if args[:2] == ["api", "repos/upstream-org/example-agent/pulls/42/comments?per_page=50"]:
+            return (
+                0,
+                json.dumps(
+                    [
+                        {
+                            "user": {"login": "reviewer-bot[bot]", "type": "Bot"},
+                            "body": "[P1] Guard import on non-Windows platforms.",
+                            "path": "tests/test_proactor.py",
+                            "line": 7,
+                            "commit_id": "deadbeef12345678",
+                            "created_at": "2026-11-25T11:04:30Z",
+                            "html_url": "https://github.com/upstream-org/example-agent/pull/42#discussion_r1",
+                        }
+                    ]
+                ),
+                "",
+            )
+        if args[:3] == ["pr", "view", "99"]:
+            return (
+                0,
+                json.dumps(
+                    {
+                        "number": 99,
+                        "title": "fix: handle connection reset in client",
+                        "state": "CLOSED",
+                        "author": {"login": "maintainer"},
+                        "isDraft": False,
+                        "headRefOid": "feedface9999",
+                        "baseRefName": "main",
+                        "headRefName": "fix/reset",
+                        "url": "https://github.com/upstream-lib/sdk/pull/99",
+                        "reviewDecision": "",
+                        "statusCheckRollup": [],
+                        "reviews": [],
+                        "comments": [
+                            {
+                                "author": {"login": "github-actions[bot]", "is_bot": True},
+                                "body": "Closed pending linked issue approval.",
+                                "createdAt": "2026-11-25T09:01:00Z",
+                                "url": "https://github.com/upstream-lib/sdk/pull/99#issuecomment-1",
+                            }
+                        ],
+                    }
+                ),
+                "",
+            )
+        if args[:2] == ["api", "repos/upstream-lib/sdk/pulls/99/comments?per_page=50"]:
+            return 0, "[]", ""
+        return 1, "", "unexpected gh call"
+
+    monkeypatch.setattr("pr_proctor.github_bridge._run_gh", fake_run_gh)
+
+    outgoing = poll_outgoing_prs(
+        user_login="maintainer",
+        managed_owners={"tanukura", "maintainer"},
+        managed_repos={"tanukura/model-mapper"},
+        include_closed=True,
+    )
+    assert len(outgoing) == 2
+    by_id = {p.id: p for p in outgoing}
+    ext_open = by_id["upstream-org/example-agent#42"]
+    ext_closed = by_id["upstream-lib/sdk#99"]
+
+    assert ext_open.is_external_submission is True
+    assert ext_open.pr_state == "open"
+    assert ext_open.ci_status == "failure"
+    assert ext_open.checks_summary[0]["name"] == "autoreviewer"
+    assert ext_open.checks_summary[0]["conclusion"] == "failure"
+    assert any(u["kind"] == "inline_comment" and u["path"] == "tests/test_proactor.py" for u in ext_open.upstream_reviews)
+
+    settings = ProctorSettings(enabled=False, auto_yield=True)
+    stage, why, nxt = compute_pr_workflow(ext_open, None, settings)
+    assert stage == "changes_needed"
+    assert "autoreviewer" in why
+    assert "1 inline comment" in why
+    assert "Upstream Feedback" in nxt
+
+    c_stage, c_why, _ = compute_pr_workflow(ext_closed, None, settings)
+    assert c_stage == "closed"
+    assert "github-actions[bot]" in c_why
+
+    # Managed PR workflow causal reasons: policy hold vs Master OFF vs Auto-Yield busy
+    repo = RepoConfig(
+        full_name="tanukura/model-mapper",
+        owner="tanukura",
+        name="model-mapper",
+        watched=True,
+        auto_review_own=False,
+    )
+    own_managed = PRItem(
+        id="tanukura/model-mapper#12",
+        repo_full_name="tanukura/model-mapper",
+        number=12,
+        title="feat: add mapper rule",
+        author="maintainer",
+        author_category="own",
+        head_sha="111",
+        status=PRStatus.DISCOVERED,
+    )
+    st1, why1, _ = compute_pr_workflow(own_managed, repo, settings)
+    assert st1 == "discovered"
+    assert "Auto-Review Own PRs" in why1
+
+    queued_managed = own_managed.model_copy(update={"status": PRStatus.QUEUED})
+    st2, why2, _ = compute_pr_workflow(queued_managed, repo, settings)
+    assert st2 == "queued"
+    assert "Master Switch is OFF" in why2
+
+    settings_on = ProctorSettings(enabled=True, auto_yield=True, idle_cooldown_s=60)
+    busy_ay = AutoYieldState(state="yielding_busy", external_connections=2, reason="Spark busy")
+    st3, why3, _ = compute_pr_workflow(queued_managed, repo, settings_on, auto_yield=busy_ay)
+    assert st3 == "queued"
+    assert "Smart Auto-Yield" in why3
+
+
+def test_external_pr_dashboard_only_safety_guardrail(tmp_path: Path) -> None:
+    store = ProctorStore(db_path=tmp_path / "ext_guard.db")
+    ext_pr = PRItem(
+        id="upstream-org/example-agent#42",
+        repo_full_name="upstream-org/example-agent",
+        number=42,
+        title="fix: external PR",
+        author="maintainer",
+        author_category="own",
+        is_external_submission=True,
+        pr_state="open",
+        ci_status="failure",
+        review_decision="CHANGES_REQUESTED",
+        head_sha="abc",
+    )
+    closed_ext = PRItem(
+        id="upstream-org/example-agent#41",
+        repo_full_name="upstream-org/example-agent",
+        number=41,
+        title="chore: closed external PR",
+        author="maintainer",
+        author_category="own",
+        is_external_submission=True,
+        pr_state="closed",
+        head_sha="def",
+    )
+    store.upsert_pr(ext_pr)
+    store.upsert_pr(closed_ext)
+
+    app = create_app(store=store, start_worker=False)
+    client = TestClient(app)
+
+    # Overview exposes workflow_pipeline & outgoing counts
+    ov = client.get("/api/overview").json()
+    assert ov["counts"]["outgoing_total"] == 2
+    assert ov["counts"]["outgoing_open"] == 1
+    assert ov["counts"]["outgoing_attention"] == 1
+    assert len(ov["extra"]["workflow_pipeline"]) == 6
+
+    # Scope filter & workflow enrichment
+    ext_list = client.get("/api/prs?scope=external").json()
+    assert len(ext_list) == 2
+    open_item = next(p for p in ext_list if p["number"] == 42)
+    assert open_item["workflow_stage"] == "changes_needed"
+    assert open_item["stage_reason"] != ""
+
+    # Toggling include_closed_outgoing=False hides closed/merged external PRs without deleting DB rows
+    client.put("/api/settings", json={"include_closed_outgoing": False})
+    ext_open_only = client.get("/api/prs?scope=external").json()
+    assert len(ext_open_only) == 1
+    assert ext_open_only[0]["number"] == 42
+
+    # Hard safety guardrail: posting, approving, or merging an external PR must fail with HTTP 400
+    r_post = client.post("/api/prs/upstream-org/example-agent/42/post")
+    assert r_post.status_code == 400
+    assert "Dashboard Only" in r_post.json()["detail"]
+
+    r_approve = client.post("/api/prs/upstream-org/example-agent/42/approve")
+    assert r_approve.status_code == 400
+    assert "Dashboard Only" in r_approve.json()["detail"]
+
+    r_merge = client.post("/api/prs/upstream-org/example-agent/42/merge", json={"method": "squash"})
+    assert r_merge.status_code == 400
+    assert "Dashboard Only" in r_merge.json()["detail"]

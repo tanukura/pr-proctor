@@ -59,6 +59,8 @@ class ProctorSettings(BaseModel):
     active_probe_interval_s: float = 1.5
     posting_mode: PostingMode = PostingMode.PRISM_APP
     include_forks: bool = False
+    track_outgoing_prs: bool = True
+    include_closed_outgoing: bool = True
     smolvm_on_blocking: bool = True
     prism_workspace_dir: str = Field(default_factory=default_prism_workspace_dir)
     wsl_distro: str = "Ubuntu"
@@ -190,13 +192,21 @@ class PRItem(BaseModel):
     title: str
     author: str
     author_category: str = "external"  # bot | own | external
+    is_external_submission: bool = False  # True when authored by @me on a non-managed external repo
+    pr_state: str = "open"  # open | closed | merged
+    review_decision: str = ""  # APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED | ""
     is_draft: bool = False
     head_sha: str
     base_ref: str = "main"
     head_ref: str = ""
     url: str = ""
     ci_status: str = "unknown"  # success | failure | pending | unknown
+    checks_summary: list[dict[str, Any]] = Field(default_factory=list)
+    upstream_reviews: list[dict[str, Any]] = Field(default_factory=list)
     status: PRStatus = PRStatus.DISCOVERED
+    workflow_stage: str = "discovered"
+    stage_reason: str = ""
+    next_action: str = ""
     verdict: str = ""  # APPROVE | REQUEST_CHANGES | PARTIALLY REVIEWED | ERROR
     blocking_count: int = 0
     advisory_count: int = 0

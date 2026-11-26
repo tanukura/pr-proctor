@@ -20,6 +20,20 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     const txt = await res.text()
+    try {
+      const parsed = JSON.parse(txt) as { detail?: string }
+      if (parsed?.detail) throw new Error(parsed.detail)
+    } catch (e) {
+      if (e instanceof Error && e.message && e.message !== txt && !txt.startsWith('{')) {
+        throw e
+      }
+      try {
+        const parsed2 = JSON.parse(txt) as { detail?: string }
+        if (parsed2?.detail) throw new Error(parsed2.detail)
+      } catch {
+        // fall through to raw text
+      }
+    }
     throw new Error(txt || `HTTP ${res.status}`)
   }
   return res.json() as Promise<T>
@@ -59,10 +73,11 @@ export const api = {
     }),
   pollRepos: () => req<{ ok: boolean; seen_open_prs: number }>('/api/repos/poll', { method: 'POST' }),
 
-  listPrs: (params?: { repo?: string; status?: string }) => {
+  listPrs: (params?: { repo?: string; status?: string; scope?: 'all' | 'external' | 'managed' }) => {
     const q = new URLSearchParams()
     if (params?.repo) q.set('repo', params.repo)
     if (params?.status) q.set('status', params.status)
+    if (params?.scope) q.set('scope', params.scope)
     const qs = q.toString()
     return req<PRItem[]>(`/api/prs${qs ? `?${qs}` : ''}`)
   },

@@ -10,7 +10,15 @@ import subprocess
 from typing import Any
 
 from pr_proctor.logging_bus import get_logger
-from pr_proctor.models import PostingMode, PRItem, PRStatus, RepoConfig, utc_now_iso
+from pr_proctor.models import (
+    AutoYieldState,
+    PostingMode,
+    PRItem,
+    ProctorSettings,
+    PRStatus,
+    RepoConfig,
+    utc_now_iso,
+)
 
 log = get_logger("github")
 
@@ -254,6 +262,168 @@ def _extract_github_review_state(reviews: Any, review_decision: str = "") -> dic
     return info
 
 
+def _extract_checks_summary(checks: Any) -> list[dict[str, Any]]:
+    """Normalize GitHub statusCheckRollup entries (CheckRun or StatusContext) into compact dicts."""
+    if not isinstance(checks, list) or not checks:
+        return []
+    items: list[dict[str, Any]] = []
+    for c in checks:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or c.get("context") or "check").strip()
+        raw_conclusion = str(c.get("conclusion") or c.get("state") or "").upper()
+        raw_status = str(c.get("status") or "").upper()
+        url = str(c.get("detailsUrl") or c.get("targetUrl") or "")
+
+        if raw_conclusion in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
+            norm_conclusion = "failure"
+            norm_status = "completed"
+        elif raw_status in ("IN_PROGRESS", "QUEUED", "PENDING", "WAITING") or (
+            raw_conclusion in ("PENDING", "") and raw_conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED")
+        ):
+            norm_conclusion = "pending"
+            norm_status = "pending"
+        elif raw_conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            norm_conclusion = "success" if raw_conclusion == "SUCCESS" else raw_conclusion.lower()
+            norm_status = "completed"
+        else:
+            norm_conclusion = raw_conclusion.lower() or "unknown"
+            norm_status = raw_status.lower() or "unknown"
+
+        items.append(
+            {
+                "name": name,
+                "status": norm_status,
+                "conclusion": norm_conclusion,
+                "details_url": url,
+            }
+        )
+    # Sort failures first, then pending, then passed
+    order = {"failure": 0, "pending": 1, "success": 2, "neutral": 3, "skipped": 4}
+    items.sort(key=lambda x: (order.get(x["conclusion"], 5), x["name"].lower()))
+    return items[:40]
+
+
+def _is_bot_actor(login: str, user_type: str = "", explicit_flag: bool = False) -> bool:
+    if explicit_flag or user_type.lower() == "bot":
+        return True
+    low = login.strip().lower()
+    return low in KNOWN_BOT_LOGINS or any(low.endswith(sfx) for sfx in KNOWN_BOT_SUFFIXES) or low.startswith("app/")
+
+
+def _extract_upstream_feedback(
+    reviews: Any,
+    issue_comments: Any = None,
+    inline_comments: Any = None,
+    pr_author: str = "",
+) -> list[dict[str, Any]]:
+    """Combine GitHub PR reviews, issue comments, and inline diff comments into structured feedback."""
+    feedback: list[dict[str, Any]] = []
+    author_low = pr_author.strip().lower()
+
+    if isinstance(reviews, list):
+        for rev in reviews:
+            if not isinstance(rev, dict):
+                continue
+            actor_obj = rev.get("author") if isinstance(rev.get("author"), dict) else {}
+            actor = str(actor_obj.get("login") or "unknown")
+            state = str(rev.get("state") or "").upper()
+            body = str(rev.get("body") or "").strip()
+            # Skip empty COMMENTED wrapper events generated alongside inline comments
+            if state == "COMMENTED" and not body:
+                continue
+            if actor.lower() == author_low and state == "COMMENTED" and not body:
+                continue
+            m_prism = PRISM_STATE_RE.search(body)
+            effective_state = m_prism.group(1) if m_prism else state
+            feedback.append(
+                {
+                    "kind": "review",
+                    "author": actor,
+                    "is_bot": _is_bot_actor(actor, explicit_flag=bool(actor_obj.get("is_bot", False))),
+                    "state": effective_state or "COMMENTED",
+                    "body": body,
+                    "path": "",
+                    "line": None,
+                    "commit_oid": str((rev.get("commit") or {}).get("oid") or "")
+                    if isinstance(rev.get("commit"), dict)
+                    else "",
+                    "submitted_at": str(rev.get("submittedAt") or ""),
+                    "url": "",
+                }
+            )
+
+    if isinstance(inline_comments, list):
+        for ic in inline_comments:
+            if not isinstance(ic, dict):
+                continue
+            user_obj = ic.get("user") if isinstance(ic.get("user"), dict) else {}
+            actor = str(user_obj.get("login") or "unknown")
+            body = str(ic.get("body") or "").strip()
+            if not body:
+                continue
+            raw_line = ic.get("line") if ic.get("line") is not None else ic.get("original_line")
+            line_num = int(raw_line) if isinstance(raw_line, int) else None
+            feedback.append(
+                {
+                    "kind": "inline_comment",
+                    "author": actor,
+                    "is_bot": _is_bot_actor(actor, user_type=str(user_obj.get("type") or "")),
+                    "state": "INLINE",
+                    "body": body,
+                    "path": str(ic.get("path") or ""),
+                    "line": line_num,
+                    "commit_oid": str(ic.get("commit_id") or "")[:12],
+                    "submitted_at": str(ic.get("created_at") or ic.get("updated_at") or ""),
+                    "url": str(ic.get("html_url") or ""),
+                }
+            )
+
+    if isinstance(issue_comments, list):
+        for cm in issue_comments:
+            if not isinstance(cm, dict):
+                continue
+            actor_obj = cm.get("author") if isinstance(cm.get("author"), dict) else {}
+            actor = str(actor_obj.get("login") or "unknown")
+            body = str(cm.get("body") or "").strip()
+            if not body:
+                continue
+            feedback.append(
+                {
+                    "kind": "comment",
+                    "author": actor,
+                    "is_bot": _is_bot_actor(actor, explicit_flag=bool(actor_obj.get("is_bot", False))),
+                    "state": "COMMENT",
+                    "body": body,
+                    "path": "",
+                    "line": None,
+                    "commit_oid": "",
+                    "submitted_at": str(cm.get("createdAt") or ""),
+                    "url": str(cm.get("url") or ""),
+                }
+            )
+
+    feedback.sort(key=lambda item: item.get("submitted_at") or "", reverse=True)
+    return feedback[:60]
+
+
+def fetch_pr_inline_comments(repo_full_name: str, number: int) -> list[dict[str, Any]]:
+    """Fetch inline code review comments via GitHub REST API."""
+    rc, out, err = _run_gh(
+        ["api", f"repos/{repo_full_name}/pulls/{number}/comments?per_page=50"],
+        timeout=15.0,
+    )
+    if rc != 0 or not out:
+        if err:
+            log.debug("Inline comment fetch skipped for %s#%d: %s", repo_full_name, number, err)
+        return []
+    try:
+        parsed = json.loads(out)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
 def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
     """Fetch currently open PRs for a watched repository using `gh pr list` (including existing reviews)."""
     rc, out, err = _run_gh(
@@ -267,7 +437,7 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
             "--limit",
             "30",
             "--json",
-            "number,title,author,isDraft,headRefOid,baseRefName,headRefName,url,statusCheckRollup,reviews,reviewDecision",
+            "number,title,state,author,isDraft,headRefOid,baseRefName,headRefName,url,statusCheckRollup,reviews,reviewDecision,comments",
         ],
         timeout=20.0,
     )
@@ -294,7 +464,9 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
         author_login = str(author_obj.get("login") or "unknown")
         is_bot = bool(author_obj.get("is_bot", False))
         cat = "bot" if is_bot else classify_author(author_login, owner_login)
-        rev_info = _extract_github_review_state(row.get("reviews"), str(row.get("reviewDecision") or ""))
+        rev_decision = str(row.get("reviewDecision") or "")
+        rev_info = _extract_github_review_state(row.get("reviews"), rev_decision)
+        checks_raw = row.get("statusCheckRollup")
 
         status = PRStatus.DISCOVERED
         verdict = rev_info["imported_verdict"]
@@ -311,12 +483,21 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
                 title=str(row.get("title") or f"PR #{num}"),
                 author=author_login,
                 author_category=cat,
+                is_external_submission=False,
+                pr_state=str(row.get("state") or "OPEN").lower(),
+                review_decision=rev_decision,
                 is_draft=bool(row.get("isDraft", False)),
                 head_sha=str(row.get("headRefOid") or ""),
                 base_ref=str(row.get("baseRefName") or "main"),
                 head_ref=str(row.get("headRefName") or ""),
                 url=str(row.get("url") or f"https://github.com/{repo_full_name}/pull/{num}"),
-                ci_status=_rollup_ci_status(row.get("statusCheckRollup")),
+                ci_status=_rollup_ci_status(checks_raw),
+                checks_summary=_extract_checks_summary(checks_raw),
+                upstream_reviews=_extract_upstream_feedback(
+                    row.get("reviews"),
+                    issue_comments=row.get("comments"),
+                    pr_author=author_login,
+                ),
                 status=status,
                 verdict=verdict,
                 summary=rev_info["imported_summary"],
@@ -328,6 +509,398 @@ def poll_repo_prs(repo_full_name: str, owner_login: str = "") -> list[PRItem]:
             )
         )
     return items
+
+
+def poll_outgoing_prs(
+    user_login: str,
+    managed_owners: set[str],
+    managed_repos: set[str],
+    include_closed: bool = True,
+    limit: int = 25,
+    existing_by_id: dict[str, PRItem] | None = None,
+) -> list[PRItem]:
+    """Discover and hydrate PRs submitted by `user_login` to external repositories."""
+    login = user_login.strip()
+    if not login:
+        return []
+
+    args = [
+        "search",
+        "prs",
+        "--author",
+        login,
+        "--limit",
+        str(max(1, min(50, limit))),
+        "--json",
+        "repository,number,title,state,isDraft,url,updatedAt",
+    ]
+    if not include_closed:
+        args.extend(["--state", "open"])
+
+    rc, out, err = _run_gh(args, timeout=20.0)
+    if rc != 0 or not out:
+        if err:
+            log.warning("Failed to search outgoing PRs for @%s: %s", login, err)
+        return []
+
+    try:
+        search_rows = json.loads(out)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(search_rows, list):
+        return []
+
+    owners_low = {o.lower() for o in managed_owners if o}
+    owners_low.add(login.lower())
+    repos_low = {r.lower() for r in managed_repos if r}
+    existing_map = existing_by_id or {}
+
+    results: list[PRItem] = []
+    for srow in search_rows:
+        if not isinstance(srow, dict):
+            continue
+        repo_obj = srow.get("repository") if isinstance(srow.get("repository"), dict) else {}
+        full_name = str(repo_obj.get("nameWithOwner") or "").strip()
+        num = int(srow.get("number") or 0)
+        if not full_name or "/" not in full_name or num <= 0:
+            continue
+        owner = full_name.split("/", 1)[0].lower()
+        # Skip repos owned by user/orgs or explicitly watched as managed repos
+        if owner in owners_low or full_name.lower() in repos_low:
+            continue
+
+        pr_id = f"{full_name}#{num}"
+        prev = existing_map.get(pr_id)
+        search_state = str(srow.get("state") or "open").lower()
+        if not include_closed and search_state != "open":
+            continue
+
+        # Fast-path: if already merged/closed in DB and search confirms still closed, skip heavy re-hydration
+        # when we already captured upstream reviews and checks.
+        if (
+            prev is not None
+            and search_state != "open"
+            and prev.pr_state in ("merged", "closed")
+            and (prev.upstream_reviews or prev.checks_summary)
+        ):
+            results.append(prev)
+            continue
+
+        v_rc, v_out, v_err = _run_gh(
+            [
+                "pr",
+                "view",
+                str(num),
+                "--repo",
+                full_name,
+                "--json",
+                "number,title,state,author,isDraft,headRefOid,baseRefName,headRefName,url,statusCheckRollup,reviews,reviewDecision,comments",
+            ],
+            timeout=20.0,
+        )
+        if v_rc != 0 or not v_out:
+            log.debug("Could not hydrate external PR %s: %s", pr_id, v_err)
+            continue
+        try:
+            detail = json.loads(v_out)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+
+        raw_state = str(detail.get("state") or "OPEN").upper()
+        pr_state = "merged" if raw_state == "MERGED" else ("closed" if raw_state == "CLOSED" else "open")
+        if not include_closed and pr_state != "open":
+            continue
+
+        head_sha = str(detail.get("headRefOid") or "")
+        rev_decision = str(detail.get("reviewDecision") or "")
+        checks_raw = detail.get("statusCheckRollup")
+
+        # Fetch inline diff comments when open, when SHA changed, or when not yet fetched
+        need_inline = (
+            pr_state == "open"
+            or prev is None
+            or prev.head_sha != head_sha
+            or not prev.upstream_reviews
+        )
+        inline_raw = fetch_pr_inline_comments(full_name, num) if need_inline else []
+        feedback = _extract_upstream_feedback(
+            detail.get("reviews"),
+            issue_comments=detail.get("comments"),
+            inline_comments=inline_raw,
+            pr_author=login,
+        )
+        if not need_inline and prev is not None and prev.upstream_reviews:
+            # Preserve previously cached inline comments on closed/unchanged PRs
+            cached_inline = [u for u in prev.upstream_reviews if u.get("kind") == "inline_comment"]
+            feedback = (feedback + cached_inline)[:60]
+            feedback.sort(key=lambda item: item.get("submitted_at") or "", reverse=True)
+
+        results.append(
+            PRItem(
+                id=pr_id,
+                repo_full_name=full_name,
+                number=num,
+                title=str(detail.get("title") or srow.get("title") or f"PR #{num}"),
+                author=login,
+                author_category="own",
+                is_external_submission=True,
+                pr_state=pr_state,
+                review_decision=rev_decision,
+                is_draft=bool(detail.get("isDraft", False)),
+                head_sha=head_sha,
+                base_ref=str(detail.get("baseRefName") or "main"),
+                head_ref=str(detail.get("headRefName") or ""),
+                url=str(detail.get("url") or srow.get("url") or f"https://github.com/{full_name}/pull/{num}"),
+                ci_status=_rollup_ci_status(checks_raw),
+                checks_summary=_extract_checks_summary(checks_raw),
+                upstream_reviews=feedback,
+                status=PRStatus.DISCOVERED,
+                github_approved=rev_decision.upper() == "APPROVED",
+                updated_at=utc_now_iso(),
+            )
+        )
+    return results
+
+
+def compute_pr_workflow(
+    pr: PRItem,
+    repo: RepoConfig | None,
+    settings: ProctorSettings,
+    auto_yield: AutoYieldState | None = None,
+    active_pr_id: str | None = None,
+) -> tuple[str, str, str]:
+    """Compute deterministic (workflow_stage, stage_reason, next_action) for any managed or external PR."""
+    if pr.pr_state == "merged":
+        return (
+            "merged",
+            f"Merged into {pr.base_ref} on GitHub.",
+            "Complete — pull request has landed upstream.",
+        )
+
+    if pr.pr_state == "closed":
+        last_note = next((u for u in pr.upstream_reviews if u.get("author")), None)
+        by_txt = f" (latest note by @{last_note['author']})" if last_note else ""
+        return (
+            "closed",
+            f"Closed without merge on GitHub{by_txt}.",
+            "Open Upstream Feedback & Checks tab to see close reason or maintainer requirements.",
+        )
+
+    if pr.status == PRStatus.SKIPPED:
+        return (
+            "skipped",
+            "Skipped manually by operator — excluded from automatic Prism dispatch.",
+            "Click Play to run an on-demand Prism review or Queue to return to backlog.",
+        )
+
+    if pr.status == PRStatus.REVIEWING or (active_pr_id and pr.id == active_pr_id):
+        nxt = (
+            "Streaming live output; external PRs stay Dashboard Only and never post to GitHub."
+            if pr.is_external_submission
+            else "Streaming live output; verdict will apply repo posting policy once complete."
+        )
+        return (
+            "reviewing",
+            f"Running local Prism Finder ({settings.finder_model}) + Verifier ({settings.checker_model}) lenses now.",
+            nxt,
+        )
+
+    if pr.status == PRStatus.SMOLVM_VERIFYING:
+        return (
+            "sandbox_verifying",
+            "Executing isolated test and reproduction check inside WSL2 SmolVM sandbox.",
+            "Wait for sandbox run to complete and inspect SmolVM Verification tab.",
+        )
+
+    if pr.status == PRStatus.QUEUED:
+        if active_pr_id and active_pr_id != pr.id:
+            return (
+                "queued",
+                f"Queued in local backlog — waiting for active Prism review on {active_pr_id} to finish.",
+                "Will dispatch automatically in FIFO order once the active job finishes.",
+            )
+        if not settings.enabled:
+            return (
+                "queued",
+                "Queued in local backlog — held because Master Switch is OFF (Backlog-Only safe mode).",
+                "Flip PROCTOR ON in the top header to drain queue, or click Play to force immediate review.",
+            )
+        if auto_yield is not None:
+            if auto_yield.state == "yielding_busy":
+                return (
+                    "queued",
+                    f"Queued — Smart Auto-Yield is pausing dispatch for interactive Spark traffic ({auto_yield.external_connections} active conn).",
+                    f"Will dispatch automatically after {settings.idle_cooldown_s}s of cluster idle, or click Play to force now.",
+                )
+            if auto_yield.state == "cooling_down":
+                return (
+                    "queued",
+                    f"Queued — Smart Auto-Yield idle cooldown ({auto_yield.cooldown_remaining_s}s remaining before dispatch).",
+                    "Will launch automatically when the idle cooldown timer reaches 0s.",
+                )
+            if auto_yield.state == "offline":
+                return (
+                    "queued",
+                    "Queued — held safely because the primary LLM cluster endpoint is offline.",
+                    "Bring your Spark / LLM endpoint online in Models & Sparks.",
+                )
+        return (
+            "queued",
+            "Queued and ready — waiting for next supervisor dispatch tick.",
+            "Prism Finder + Verifier will launch momentarily.",
+        )
+
+    if pr.status == PRStatus.ERROR:
+        return (
+            "error",
+            pr.summary or "Local Prism review exited with an execution error.",
+            "Inspect Raw Prism Logs tab for details, then click Play to retry.",
+        )
+
+    # External outgoing PRs submitted to other maintainers' repositories
+    if pr.is_external_submission:
+        inline_cnt = sum(1 for u in pr.upstream_reviews if u.get("kind") == "inline_comment")
+        failed_checks = [str(c.get("name")) for c in pr.checks_summary if c.get("conclusion") == "failure"]
+        pending_checks = [str(c.get("name")) for c in pr.checks_summary if c.get("status") == "pending"]
+        up_changes = pr.review_decision.upper() == "CHANGES_REQUESTED" or any(
+            u.get("state") in ("CHANGES_REQUESTED", "REQUEST_CHANGES")
+            for u in pr.upstream_reviews
+            if u.get("kind") == "review"
+        )
+        up_approved = pr.review_decision.upper() == "APPROVED" or pr.github_approved
+        local_note = (
+            f" Local self-review: {pr.verdict} ({pr.blocking_count} blocking, {pr.advisory_count} adv)."
+            if pr.verdict
+            else ""
+        )
+
+        if up_changes or pr.ci_status == "failure" or pr.status == PRStatus.CHANGES_REQUESTED:
+            parts: list[str] = []
+            if up_changes:
+                parts.append("upstream reviewer requested changes")
+            if failed_checks:
+                shown = ", ".join(failed_checks[:3])
+                more = f" +{len(failed_checks) - 3} more" if len(failed_checks) > 3 else ""
+                parts.append(f"failing check(s): {shown}{more}")
+            elif pr.ci_status == "failure":
+                parts.append("upstream CI failed")
+            if not parts and pr.status == PRStatus.CHANGES_REQUESTED:
+                parts.append(f"local Prism self-review flagged {pr.blocking_count} blocking issue(s)")
+            inline_txt = f" · {inline_cnt} inline comment(s)" if inline_cnt else ""
+            reason = f"Needs attention ({'; '.join(parts)}{inline_txt}).{local_note}"
+            return (
+                "changes_needed",
+                reason,
+                "Inspect Upstream Feedback & Checks tab, push fixes to your branch, or click Play for local self-review.",
+            )
+
+        if pr.is_draft:
+            return (
+                "discovered",
+                f"Open as Draft PR on external repo (locked to Dashboard Only).{local_note}",
+                "Click Play to run a local Prism self-review before marking Ready for Review upstream.",
+            )
+
+        if up_approved and pr.ci_status in ("success", "unknown"):
+            return (
+                "ready_to_land",
+                f"Approved upstream and CI is {pr.ci_status} — awaiting upstream maintainer merge.{local_note}",
+                "No action needed; external repo is locked to Dashboard Only.",
+            )
+
+        if pr.ci_status == "pending" or pending_checks:
+            p_cnt = len(pending_checks) or 1
+            return (
+                "awaiting_upstream",
+                f"Upstream CI checks running ({p_cnt} pending) on external repo.{local_note}",
+                "Wait for upstream checks & maintainer review, or click Play for local Prism self-review.",
+            )
+
+        inline_txt = f"{inline_cnt} inline comment(s); " if inline_cnt else ""
+        return (
+            "awaiting_upstream",
+            f"Submitted upstream ({inline_txt}CI {pr.ci_status}) — awaiting maintainer review.{local_note}",
+            "Click Play anytime to run a local Prism self-review (Dashboard Only — never posts upstream).",
+        )
+
+    # Managed repository PRs (personal / organization repos)
+    if pr.status == PRStatus.CHANGES_REQUESTED:
+        return (
+            "changes_needed",
+            f"Prism requested changes ({pr.blocking_count} blocking, {pr.advisory_count} advisory) · CI {pr.ci_status}.",
+            "Review Prism Report / SmolVM output; pushing a new commit automatically re-queues review.",
+        )
+
+    if pr.status == PRStatus.PARTIAL:
+        return (
+            "changes_needed",
+            f"Prism completed a partial review ({pr.blocking_count} blocking, {pr.advisory_count} advisory).",
+            "Inspect Prism Report or click Play to re-run a full review.",
+        )
+
+    if pr.status == PRStatus.APPROVED:
+        if pr.ci_status == "failure":
+            return (
+                "changes_needed",
+                "Prism verdict is APPROVE, but GitHub CI checks failed (auto-approve/merge blocked by policy).",
+                "Inspect failing check runs in Upstream Feedback & Checks before approving.",
+            )
+        if pr.ci_status == "pending":
+            return (
+                "awaiting_upstream",
+                "Prism verdict is APPROVE — waiting for pending GitHub CI checks to complete.",
+                "Approve or Squash Merge once CI turns green.",
+            )
+        if pr.github_approved:
+            return (
+                "ready_to_land",
+                f"Approved on GitHub ({pr.github_posted_as or 'verified'}) and CI is {pr.ci_status}.",
+                "Ready to Squash Merge on GitHub.",
+            )
+        return (
+            "ready_to_land",
+            f"Local Prism verdict is APPROVE (0 blocking) and CI is {pr.ci_status}, pending GitHub approval.",
+            "Click Approve to submit approval on GitHub, or enable auto-approve in Repos & Rules.",
+        )
+
+    # Default: DISCOVERED on a managed repo — explain exact policy gate holding it
+    if repo is None or not repo.watched:
+        return (
+            "discovered",
+            f"Held at Policy Gate — repository {pr.repo_full_name} is not marked Watched.",
+            "Enable Watch in Repos & Rules, or click Play for an on-demand review.",
+        )
+    if pr.is_draft and not repo.include_drafts:
+        return (
+            "discovered",
+            f"Held at Policy Gate — PR is a Draft and 'Include Drafts' is OFF for {pr.repo_full_name}.",
+            "Mark PR Ready for Review on GitHub, enable Include Drafts, or click Play.",
+        )
+    if pr.author_category == "own" and not repo.auto_review_own:
+        return (
+            "discovered",
+            f"Held at Policy Gate — authored by @{pr.author} (own PR) and 'Auto-Review Own PRs' is OFF.",
+            "Click Play for an on-demand self-review, or enable Auto-Review Own PRs in Repos & Rules.",
+        )
+    if pr.author_category == "bot" and not repo.auto_review_bots:
+        return (
+            "discovered",
+            f"Held at Policy Gate — bot author @{pr.author} and 'Auto-Review Bots' is OFF.",
+            "Click Play to review manually, or enable Auto-Review Bots in Repos & Rules.",
+        )
+    if pr.author_category == "external" and not repo.auto_review_external:
+        return (
+            "discovered",
+            f"Held at Policy Gate — external author @{pr.author} and 'Auto-Review External' is OFF.",
+            "Click Play to review manually, or enable Auto-Review External in Repos & Rules.",
+        )
+    return (
+        "discovered",
+        "Discovered on GitHub — awaiting policy evaluation on next poll cycle.",
+        "Click Queue or Play to run Prism review immediately.",
+    )
 
 
 def should_auto_review(pr: PRItem, repo: RepoConfig) -> bool:

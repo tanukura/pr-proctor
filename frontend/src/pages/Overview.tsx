@@ -1,10 +1,13 @@
 import { useState } from 'react'
 import {
   Activity,
+  ArrowRight,
+  ArrowUpRight,
   Box,
   CheckCircle2,
   Cpu,
   GitPullRequest,
+  Lock,
   PauseCircle,
   PlayCircle,
   ScrollText,
@@ -14,7 +17,7 @@ import {
 } from 'lucide-react'
 import { api } from '../api/client'
 import { formatBytes, formatRelative, StatusPill } from '../components/Shared'
-import type { ControlOverview, TelemetryPoint } from '../types'
+import type { ControlOverview, TelemetryPoint, WorkflowPipelineNode } from '../types'
 
 function formatAxisTick(v: number): string {
   if (v <= 0) return '0'
@@ -251,6 +254,23 @@ function DualAxisSparkChart({
   )
 }
 
+function pipelineNodeTone(
+  status: WorkflowPipelineNode['status'],
+): 'cyan' | 'emerald' | 'amber' | 'rose' | 'zinc' {
+  switch (status) {
+    case 'active':
+      return 'cyan'
+    case 'ready':
+      return 'emerald'
+    case 'holding':
+      return 'amber'
+    case 'attention':
+      return 'rose'
+    default:
+      return 'zinc'
+  }
+}
+
 export function Overview({
   overview,
   onRefresh,
@@ -258,12 +278,16 @@ export function Overview({
 }: {
   overview: ControlOverview
   onRefresh: () => void
-  onNavigate: (tab: 'prs' | 'repos' | 'models' | 'performance' | 'logs' | 'sandbox') => void
+  onNavigate: (
+    tab: 'prs' | 'repos' | 'models' | 'performance' | 'logs' | 'sandbox',
+    prScope?: 'all' | 'external' | 'org' | 'personal',
+  ) => void
 }) {
   const [logScale, setLogScale] = useState(false)
   const { settings, auto_yield: ay, endpoints, telemetry_history, sandbox, counts, active_pr } = overview
   const activeMetrics = overview.extra?.active_run_metrics
   const latestRun = overview.extra?.latest_run
+  const pipeline = overview.extra?.workflow_pipeline || []
   const primary = endpoints.find((e) => e.endpoint_id === ay.primary_endpoint_id) || endpoints[0]
 
   // Compute active-window (non-idle!) Decode & Prefill stats from active job, else latest completed job, else active chart samples
@@ -318,6 +342,71 @@ export function Overview({
 
   return (
     <div className="space-y-5">
+      {/* Live End-to-End Workflow Pipeline */}
+      {pipeline.length > 0 && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/75 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                <ArrowRight className="w-4 h-4 text-cyan-400" />
+                Live End-to-End Workflow Pipeline — What Stage Things Are At &amp; Why
+              </h2>
+              <p className="text-xs text-zinc-400">
+                Every stage below shows its real-time gate state and the exact reason PRs are advancing or holding. Click
+                any stage to inspect or configure it.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('prs', 'external')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-cyan-500/35 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 cursor-pointer"
+            >
+              <ArrowUpRight className="w-3.5 h-3.5" />
+              Submitted External PRs ({counts.outgoing_open ?? 0} open
+              {(counts.outgoing_attention ?? 0) > 0 ? ` · ${counts.outgoing_attention} need attention` : ''})
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-2.5">
+            {pipeline.map((node) => {
+              const tone = pipelineNodeTone(node.status)
+              const borderCls =
+                node.status === 'active'
+                  ? 'border-cyan-500/50 bg-cyan-500/10'
+                  : node.status === 'holding'
+                    ? 'border-amber-500/35 bg-amber-500/5'
+                    : node.status === 'attention'
+                      ? 'border-rose-500/40 bg-rose-500/5'
+                      : 'border-zinc-800 bg-zinc-950/65'
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  onClick={() =>
+                    onNavigate(node.target_tab, node.id === 'verdict' && (counts.outgoing_attention ?? 0) > 0 ? 'external' : 'all')
+                  }
+                  className={`text-left rounded-lg border ${borderCls} hover:border-zinc-600 p-3 flex flex-col justify-between gap-2 transition-colors cursor-pointer`}
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-zinc-800 text-[10px] font-mono font-bold text-zinc-200">
+                        {node.step}
+                      </span>
+                      <StatusPill tone={tone}>{node.badge}</StatusPill>
+                    </div>
+                    <div className="text-xs font-semibold text-zinc-100 leading-snug">{node.title}</div>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed border-t border-zinc-800/80 pt-1.5">
+                    <span className="text-zinc-500 font-medium">Why: </span>
+                    {node.why}
+                  </p>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Top KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
@@ -374,29 +463,54 @@ export function Overview({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('prs')}
-          className="text-left rounded-xl border border-zinc-800 bg-zinc-900/70 hover:border-zinc-700 p-4 transition-colors cursor-pointer"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-zinc-400 uppercase tracking-wider">PR Backlog & Verdicts</span>
-            <GitPullRequest className="w-4 h-4 text-violet-400" />
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400 uppercase tracking-wider">PR Workflow &amp; Outgoing</span>
+              <GitPullRequest className="w-4 h-4 text-violet-400" />
+            </div>
+            <div className="mt-2 flex items-baseline gap-3">
+              <button
+                type="button"
+                onClick={() => onNavigate('prs', 'all')}
+                className="flex items-baseline gap-1.5 hover:opacity-80 cursor-pointer"
+              >
+                <span className="text-2xl font-bold text-zinc-100">{counts.queued ?? 0}</span>
+                <span className="text-xs text-zinc-400">queued</span>
+              </button>
+              <span className="text-zinc-700">·</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('prs', 'external')}
+                className="flex items-baseline gap-1.5 hover:opacity-80 cursor-pointer"
+              >
+                <span className="text-xl font-bold text-cyan-300">{counts.outgoing_open ?? 0}</span>
+                <span className="text-xs text-zinc-400">external open</span>
+              </button>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-zinc-100">{counts.queued ?? 0}</span>
-            <span className="text-xs text-zinc-400">queued in backlog</span>
-          </div>
-          <div className="mt-3 flex flex-wrap gap-2 text-xs">
+          <div className="mt-3 flex flex-wrap gap-1.5 text-xs">
             <StatusPill tone="emerald">
               <CheckCircle2 className="w-3 h-3" /> {counts.approved ?? 0} approved
             </StatusPill>
-            <StatusPill tone="rose">
-              <ShieldAlert className="w-3 h-3" /> {counts.changes_requested ?? 0} blocked
-            </StatusPill>
-            <StatusPill tone="zinc">{counts.total ?? 0} total</StatusPill>
+            {(counts.changes_requested ?? 0) > 0 && (
+              <StatusPill tone="rose">
+                <ShieldAlert className="w-3 h-3" /> {counts.changes_requested} blocked
+              </StatusPill>
+            )}
+            {(counts.outgoing_attention ?? 0) > 0 ? (
+              <button type="button" onClick={() => onNavigate('prs', 'external')} className="cursor-pointer">
+                <StatusPill tone="rose">
+                  <ArrowUpRight className="w-3 h-3" /> {counts.outgoing_attention} ext attention
+                </StatusPill>
+              </button>
+            ) : (
+              <StatusPill tone="zinc">
+                <Lock className="w-3 h-3" /> Ext: Dashboard Only
+              </StatusPill>
+            )}
           </div>
-        </button>
+        </div>
 
         <button
           type="button"

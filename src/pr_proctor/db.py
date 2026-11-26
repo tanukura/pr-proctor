@@ -293,10 +293,40 @@ class ProctorStore:
 
     def counts_by_status(self) -> dict[str, int]:
         counts = {s.value: 0 for s in PRStatus}
+        outgoing_total = 0
+        outgoing_open = 0
+        outgoing_attention = 0
+        managed_total = 0
         with self._lock, self._connect() as conn:
-            for row in conn.execute("SELECT status, COUNT(*) as c FROM pr_items GROUP BY status"):
-                counts[str(row["status"])] = int(row["c"])
-        counts["total"] = sum(v for k, v in counts.items() if k != "total")
+            for row in conn.execute("SELECT status, payload FROM pr_items"):
+                st = str(row["status"])
+                counts[st] = counts.get(st, 0) + 1
+                try:
+                    item = PRItem.model_validate_json(row["payload"])
+                except Exception:
+                    continue
+                if item.is_external_submission:
+                    outgoing_total += 1
+                    if item.pr_state == "open":
+                        outgoing_open += 1
+                        has_up_changes = item.review_decision.upper() == "CHANGES_REQUESTED" or any(
+                            u.get("state") == "CHANGES_REQUESTED"
+                            for u in item.upstream_reviews
+                            if u.get("kind") == "review"
+                        )
+                        if (
+                            item.ci_status == "failure"
+                            or has_up_changes
+                            or item.status == PRStatus.CHANGES_REQUESTED
+                        ):
+                            outgoing_attention += 1
+                else:
+                    managed_total += 1
+        counts["total"] = managed_total + outgoing_total
+        counts["managed_total"] = managed_total
+        counts["outgoing_total"] = outgoing_total
+        counts["outgoing_open"] = outgoing_open
+        counts["outgoing_attention"] = outgoing_attention
         return counts
 
     # --- Telemetry History ---

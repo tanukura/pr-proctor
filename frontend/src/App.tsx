@@ -28,6 +28,7 @@ type NavTab = 'overview' | 'prs' | 'repos' | 'models' | 'performance' | 'logs' |
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>('overview')
+  const [prScopeJump, setPrScopeJump] = useState<'all' | 'external' | 'org' | 'personal'>('all')
   const [overview, setOverview] = useState<ControlOverview | null>(null)
   const [logsOpen, setLogsOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -79,9 +80,10 @@ export default function App() {
   }
 
   const primary = overview?.endpoints.find((e) => e.endpoint_id === overview.auto_yield.primary_endpoint_id) || overview?.endpoints[0]
+  const prActionCount = (overview?.counts.queued || 0) + (overview?.counts.outgoing_attention || 0)
   const navItems: { id: NavTab; label: string; icon: typeof Activity; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: Activity },
-    { id: 'prs', label: 'Pull Requests', icon: GitPullRequest, badge: overview?.counts.queued || undefined },
+    { id: 'prs', label: 'Pull Requests', icon: GitPullRequest, badge: prActionCount || undefined },
     { id: 'repos', label: 'Repos & Rules', icon: FolderGit2 },
     { id: 'models', label: 'Models & Sparks', icon: Cpu },
     { id: 'performance', label: 'Performance', icon: Gauge },
@@ -218,7 +220,14 @@ export default function App() {
         ) : (
           <>
             {tab === 'overview' && (
-              <Overview overview={overview} onRefresh={refresh} onNavigate={(next) => setTab(next)} />
+              <Overview
+                overview={overview}
+                onRefresh={refresh}
+                onNavigate={(next, prScope) => {
+                  if (prScope) setPrScopeJump(prScope)
+                  setTab(next)
+                }}
+              />
             )}
             {tab === 'prs' && (
               <PullRequests
@@ -227,6 +236,7 @@ export default function App() {
                 includeForks={overview.settings.include_forks}
                 postingMode={overview.settings.posting_mode}
                 prismAppConfigured={Boolean(overview.extra?.prism_app_configured)}
+                initialScope={prScopeJump}
                 onGlobalRefresh={refresh}
               />
             )}
@@ -371,22 +381,46 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-1 flex flex-wrap items-center gap-6">
-              <ToggleSwitch
-                label="Smart Auto-Yield"
-                checked={draftSettings.auto_yield}
-                onChange={(v) => setDraftSettings({ ...draftSettings, auto_yield: v })}
-              />
-              <ToggleSwitch
-                label="Auto-SmolVM on P0/P1"
-                checked={draftSettings.smolvm_on_blocking}
-                onChange={(v) => setDraftSettings({ ...draftSettings, smolvm_on_blocking: v })}
-              />
-              <ToggleSwitch
-                label="Include Forked Repos"
-                checked={draftSettings.include_forks}
-                onChange={(v) => setDraftSettings({ ...draftSettings, include_forks: v })}
-              />
+            <div className="pt-1 space-y-3">
+              <div className="flex flex-wrap items-center gap-6">
+                <ToggleSwitch
+                  label="Smart Auto-Yield"
+                  checked={draftSettings.auto_yield}
+                  onChange={(v) => setDraftSettings({ ...draftSettings, auto_yield: v })}
+                />
+                <ToggleSwitch
+                  label="Auto-SmolVM on P0/P1"
+                  checked={draftSettings.smolvm_on_blocking}
+                  onChange={(v) => setDraftSettings({ ...draftSettings, smolvm_on_blocking: v })}
+                />
+                <ToggleSwitch
+                  label="Include Forked Repos"
+                  checked={draftSettings.include_forks}
+                  onChange={(v) => setDraftSettings({ ...draftSettings, include_forks: v })}
+                />
+              </div>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 space-y-2">
+                <div className="text-[11px] font-medium text-zinc-200">
+                  Submitted External PRs (Dashboard-Only Safety Lock)
+                </div>
+                <div className="flex flex-wrap items-center gap-6">
+                  <ToggleSwitch
+                    label="Track My External PRs"
+                    checked={draftSettings.track_outgoing_prs ?? true}
+                    onChange={(v) => setDraftSettings({ ...draftSettings, track_outgoing_prs: v })}
+                  />
+                  <ToggleSwitch
+                    label="Include Closed / Merged External PRs"
+                    checked={draftSettings.include_closed_outgoing ?? true}
+                    onChange={(v) => setDraftSettings({ ...draftSettings, include_closed_outgoing: v })}
+                  />
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Monitors PRs you submit to external repositories (CI checks, upstream bot/maintainer reviews, inline
+                  comments) and enables 1-click local Prism self-reviews without ever posting upstream.
+                </p>
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-3 border-t border-zinc-800">

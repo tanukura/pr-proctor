@@ -190,15 +190,25 @@ def create_app(
     def list_prs(
         repo: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        scope: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
-        return [p.model_dump() for p in db.list_prs(repo_full_name=repo, status=status)]
+        settings = db.get_settings()
+        items = db.list_prs(repo_full_name=repo, status=status)
+        if not settings.include_closed_outgoing:
+            items = [p for p in items if not (p.is_external_submission and p.pr_state in ("closed", "merged"))]
+        if scope == "external":
+            items = [p for p in items if p.is_external_submission]
+        elif scope == "managed":
+            items = [p for p in items if not p.is_external_submission]
+        enriched = worker.enrich_prs_workflow(items)
+        return [p.model_dump() for p in enriched]
 
     @app.get("/api/prs/{owner}/{name}/{number}")
     def get_pr_detail(owner: str, name: str, number: int) -> dict[str, Any]:
         pr = db.get_pr(f"{owner}/{name}#{number}")
         if not pr:
             raise HTTPException(status_code=404, detail="PR not found")
-        return pr.model_dump()
+        return worker.enrich_pr_workflow(pr).model_dump()
 
     @app.post("/api/prs/{owner}/{name}/{number}/queue")
     def queue_pr(owner: str, name: str, number: int) -> dict[str, Any]:
@@ -231,6 +241,11 @@ def create_app(
         pr = db.get_pr(f"{owner}/{name}#{number}")
         if not pr:
             raise HTTPException(status_code=404, detail="PR not found")
+        if pr.is_external_submission:
+            raise HTTPException(
+                status_code=400,
+                detail="External submitted PRs are locked to Dashboard Only — PR Proctor never posts reviews to external repositories.",
+            )
         settings = db.get_settings()
         repo = db.get_repo(pr.repo_full_name)
         mode = resolve_posting_mode(settings.posting_mode, repo)
@@ -246,13 +261,18 @@ def create_app(
             pr.github_posted = True
             pr.github_posted_as = mode.value
             db.upsert_pr(pr)
-        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+        return {"ok": ok, "message": msg, "pr": worker.enrich_pr_workflow(pr).model_dump()}
 
     @app.post("/api/prs/{owner}/{name}/{number}/approve")
     def approve_pr_now(owner: str, name: str, number: int) -> dict[str, Any]:
         pr = db.get_pr(f"{owner}/{name}#{number}")
         if not pr:
             raise HTTPException(status_code=404, detail="PR not found")
+        if pr.is_external_submission:
+            raise HTTPException(
+                status_code=400,
+                detail="External submitted PRs are locked to Dashboard Only — PR Proctor never approves PRs on external repositories.",
+            )
         settings = db.get_settings()
         repo = db.get_repo(pr.repo_full_name)
         mode = resolve_posting_mode(settings.posting_mode, repo)
@@ -262,15 +282,20 @@ def create_app(
             pr.github_posted_as = mode.value
             pr.github_approved = True
             db.upsert_pr(pr)
-        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+        return {"ok": ok, "message": msg, "pr": worker.enrich_pr_workflow(pr).model_dump()}
 
     @app.post("/api/prs/{owner}/{name}/{number}/merge")
     def merge_pr_now(owner: str, name: str, number: int, payload: MergePayload) -> dict[str, Any]:
         pr = db.get_pr(f"{owner}/{name}#{number}")
         if not pr:
             raise HTTPException(status_code=404, detail="PR not found")
+        if pr.is_external_submission:
+            raise HTTPException(
+                status_code=400,
+                detail="External submitted PRs are locked to Dashboard Only — PR Proctor never merges PRs on external repositories.",
+            )
         ok, msg = merge_pr_on_github(pr.repo_full_name, pr.number, method=payload.method)
-        return {"ok": ok, "message": msg, "pr": pr.model_dump()}
+        return {"ok": ok, "message": msg, "pr": worker.enrich_pr_workflow(pr).model_dump()}
 
     @app.post("/api/prs/{owner}/{name}/{number}/sandbox")
     def sandbox_pr_now(owner: str, name: str, number: int, payload: SandboxRunPayload) -> dict[str, Any]:

@@ -10,10 +10,12 @@ from typing import Any
 from pr_proctor.db import ProctorStore
 from pr_proctor.github_bridge import (
     approve_pr_on_github,
+    compute_pr_workflow,
     discover_repos,
     get_gh_identity,
     get_gh_token,
     merge_pr_on_github,
+    poll_outgoing_prs,
     poll_repo_prs,
     post_pr_review,
     prism_app_configured,
@@ -271,11 +273,11 @@ class ProctorWorker:
                 settings = self.store.get_settings()
                 now = time.monotonic()
 
-                # 1. Poll watched repos on schedule (always discovers & backlogs PRs even when Master is OFF)
+                # 1. Poll watched repos & outgoing external PRs on schedule (always discovers even when Master is OFF)
                 if now - self._last_poll_mono >= max(15, int(settings.poll_interval_s)):
                     self._last_poll_mono = now
                     watched = [r for r in self.store.list_repos() if r.watched]
-                    if watched:
+                    if watched or settings.track_outgoing_prs:
                         self.poll_watched_repos_now()
 
                 # 2. Dispatch next queued PR only if Master ON + Auto-Yield ready + no active Prism job
@@ -317,16 +319,64 @@ class ProctorWorker:
                 self.store.upsert_repo(repo)
         return self.store.list_repos()
 
+    def enrich_pr_workflow(self, pr: PRItem) -> PRItem:
+        settings = self.store.get_settings()
+        repo = self.store.get_repo(pr.repo_full_name)
+        with self._lock:
+            ay = self._latest_auto_yield
+            active_id = self._active_pr_id
+        stage, reason, nxt = compute_pr_workflow(
+            pr=pr,
+            repo=repo,
+            settings=settings,
+            auto_yield=ay,
+            active_pr_id=active_id,
+        )
+        pr.workflow_stage = stage
+        pr.stage_reason = reason
+        pr.next_action = nxt
+        return pr
+
+    def enrich_prs_workflow(self, prs: list[PRItem]) -> list[PRItem]:
+        settings = self.store.get_settings()
+        repos_map = {r.full_name.lower(): r for r in self.store.list_repos()}
+        with self._lock:
+            ay = self._latest_auto_yield
+            active_id = self._active_pr_id
+        for pr in prs:
+            repo = repos_map.get(pr.repo_full_name.lower())
+            stage, reason, nxt = compute_pr_workflow(
+                pr=pr,
+                repo=repo,
+                settings=settings,
+                auto_yield=ay,
+                active_pr_id=active_id,
+            )
+            pr.workflow_stage = stage
+            pr.stage_reason = reason
+            pr.next_action = nxt
+        return prs
+
     def poll_watched_repos_now(self) -> int:
         settings = self.store.get_settings()
+        if not self._github_user:
+            user, orgs = get_gh_identity()
+            if user:
+                with self._lock:
+                    self._github_user = user
+                    self._github_orgs = orgs
+
+        all_repos = self.store.list_repos()
         watched = [
             r
-            for r in self.store.list_repos()
+            for r in all_repos
             if r.watched and (settings.include_forks or not r.is_fork)
         ]
-        if not watched:
-            return 0
         owner_login = self._github_user
+        with self._lock:
+            ay = self._latest_auto_yield
+            active_id = self._active_pr_id
+
         total_seen = 0
         for repo in watched:
             prs = poll_repo_prs(repo.full_name, owner_login=owner_login)
@@ -338,24 +388,37 @@ class ProctorWorker:
                 if existing is None:
                     # If GitHub already has a Prism verdict / approval, preserve that imported state
                     if incoming.github_posted or incoming.github_approved:
-                        log.info("Hydrated existing GitHub/Prism review state for %s (%s)", incoming.id, incoming.verdict or "approved")
+                        log.info(
+                            "Hydrated existing GitHub/Prism review state for %s (%s)",
+                            incoming.id,
+                            incoming.verdict or "approved",
+                        )
                     elif should_auto_review(incoming, repo):
                         incoming.status = PRStatus.QUEUED
                         incoming.queued_at = utc_now_iso()
                         log.info("Backlogged new PR %s (%s) per repo policy", incoming.id, incoming.author_category)
                     else:
                         incoming.status = PRStatus.DISCOVERED
+                    stage, reason, nxt = compute_pr_workflow(incoming, repo, settings, ay, active_id)
+                    incoming.workflow_stage = stage
+                    incoming.stage_reason = reason
+                    incoming.next_action = nxt
                     self.store.upsert_pr(incoming)
                 else:
                     # Update metadata; sync live GitHub approval/posted state; re-queue on new commit
                     sha_changed = bool(incoming.head_sha and existing.head_sha and incoming.head_sha != existing.head_sha)
                     existing.title = incoming.title
                     existing.is_draft = incoming.is_draft
+                    existing.pr_state = incoming.pr_state
+                    existing.review_decision = incoming.review_decision
                     existing.ci_status = incoming.ci_status
+                    existing.checks_summary = incoming.checks_summary
+                    existing.upstream_reviews = incoming.upstream_reviews
                     existing.base_ref = incoming.base_ref
                     existing.head_ref = incoming.head_ref
                     existing.url = incoming.url
                     existing.author_category = incoming.author_category
+                    existing.is_external_submission = False
                     if incoming.github_approved:
                         existing.github_approved = True
                     if incoming.github_posted and not existing.github_posted:
@@ -377,6 +440,58 @@ class ProctorWorker:
                             existing.queued_at = utc_now_iso()
                             existing.summary = "New commit pushed — re-queued"
                             log.info("New commit on %s — re-queued for Prism review", existing.id)
+                    stage, reason, nxt = compute_pr_workflow(existing, repo, settings, ay, active_id)
+                    existing.workflow_stage = stage
+                    existing.stage_reason = reason
+                    existing.next_action = nxt
+                    self.store.upsert_pr(existing)
+
+        # Poll outgoing PRs authored by @me on external repositories (strictly Dashboard Only)
+        if settings.track_outgoing_prs and owner_login:
+            managed_owners = set(self._github_orgs) | {owner_login}
+            managed_repos = {r.full_name for r in all_repos if not r.is_fork}
+            existing_ext = {p.id: p for p in self.store.list_prs() if p.is_external_submission}
+            outgoing = poll_outgoing_prs(
+                user_login=owner_login,
+                managed_owners=managed_owners,
+                managed_repos=managed_repos,
+                include_closed=settings.include_closed_outgoing,
+                existing_by_id=existing_ext,
+            )
+            for out_pr in outgoing:
+                total_seen += 1
+                existing = self.store.get_pr(out_pr.id)
+                if existing is None:
+                    stage, reason, nxt = compute_pr_workflow(out_pr, None, settings, ay, active_id)
+                    out_pr.workflow_stage = stage
+                    out_pr.stage_reason = reason
+                    out_pr.next_action = nxt
+                    self.store.upsert_pr(out_pr)
+                else:
+                    sha_changed = bool(out_pr.head_sha and existing.head_sha and out_pr.head_sha != existing.head_sha)
+                    existing.is_external_submission = True
+                    existing.title = out_pr.title
+                    existing.is_draft = out_pr.is_draft
+                    existing.pr_state = out_pr.pr_state
+                    existing.review_decision = out_pr.review_decision
+                    existing.ci_status = out_pr.ci_status
+                    existing.checks_summary = out_pr.checks_summary
+                    existing.upstream_reviews = out_pr.upstream_reviews
+                    existing.base_ref = out_pr.base_ref
+                    existing.head_ref = out_pr.head_ref
+                    existing.url = out_pr.url
+                    existing.github_approved = out_pr.github_approved
+                    if sha_changed and existing.status not in (PRStatus.REVIEWING, PRStatus.SMOLVM_VERIFYING):
+                        existing.head_sha = out_pr.head_sha
+                        existing.status = PRStatus.DISCOVERED
+                        existing.verdict = ""
+                        existing.blocking_count = 0
+                        existing.advisory_count = 0
+                        existing.summary = "New commit pushed upstream — click Play for fresh local self-review"
+                    stage, reason, nxt = compute_pr_workflow(existing, None, settings, ay, active_id)
+                    existing.workflow_stage = stage
+                    existing.stage_reason = reason
+                    existing.next_action = nxt
                     self.store.upsert_pr(existing)
         return total_seen
 
@@ -634,7 +749,12 @@ class ProctorWorker:
                 self.store.record_review_run(run_metric)
 
             # Optional autonomous GitHub posting / approval / merge according to repo policy + posting identity
-            if repo and pr.status in (PRStatus.APPROVED, PRStatus.CHANGES_REQUESTED, PRStatus.PARTIAL):
+            # Hard Safety Law: NEVER auto-post, approve, or merge on external submitted PRs.
+            if (
+                not pr.is_external_submission
+                and repo
+                and pr.status in (PRStatus.APPROVED, PRStatus.CHANGES_REQUESTED, PRStatus.PARTIAL)
+            ):
                 mode = resolve_posting_mode(settings.posting_mode, repo)
                 if pr.status == PRStatus.APPROVED and should_auto_approve(pr, repo):
                     ok, msg = approve_pr_on_github(pr.repo_full_name, pr.number, pr.report_markdown, mode)
@@ -781,6 +901,122 @@ class ProctorWorker:
         history = self.store.get_telemetry_history(endpoint_id=primary_id or None, limit=120)
         recent_runs = self.store.list_review_runs(limit=1)
         latest_run = recent_runs[0].model_dump() if recent_runs else None
+        counts = self.store.counts_by_status()
+        if active_pr is not None:
+            active_pr = self.enrich_pr_workflow(active_pr)
+
+        watched_count = sum(
+            1 for r in self.store.list_repos() if r.watched and (settings.include_forks or not r.is_fork)
+        )
+        queued_n = counts.get("queued", 0)
+        disc_n = counts.get("discovered", 0)
+        out_open = counts.get("outgoing_open", 0)
+        out_attn = counts.get("outgoing_attention", 0)
+
+        yield_stage_status = (
+            "ready"
+            if ay.state == "ready"
+            else ("holding" if ay.state in ("paused_manual", "yielding_busy", "cooling_down") else "offline")
+        )
+        prism_stage_status = "active" if active_pr is not None else ("holding" if queued_n > 0 else "idle")
+        prism_why = (
+            f"Actively reviewing {active_pr.id} with {settings.finder_model}."
+            if active_pr is not None
+            else (
+                f"{queued_n} queued PR(s) waiting on Gate 3 ({ay.reason})"
+                if queued_n > 0
+                else (
+                    f"Standby — last run {recent_runs[0].pr_id} ({recent_runs[0].verdict})."
+                    if recent_runs
+                    else "Idle — no PRs currently executing."
+                )
+            )
+        )
+        verdict_status = (
+            "attention"
+            if (counts.get("changes_requested", 0) > 0 or out_attn > 0)
+            else ("ready" if counts.get("approved", 0) > 0 else "idle")
+        )
+        verdict_why = (
+            f"{counts.get('approved', 0)} approved · {counts.get('changes_requested', 0)} blocked · "
+            f"{out_open} open external PR(s)"
+            + (f" ({out_attn} needing attention; Dashboard Only)." if out_attn else " (Dashboard Only).")
+        )
+
+        workflow_pipeline = [
+            {
+                "id": "sync",
+                "step": 1,
+                "title": "GitHub Sync & Discovery",
+                "status": "ready" if (watched_count > 0 or settings.track_outgoing_prs) else "idle",
+                "badge": f"{counts.get('total', 0)} PRs",
+                "why": (
+                    f"Polling {watched_count} watched repo(s) every {settings.poll_interval_s}s"
+                    + (
+                        f" + tracking your external PRs ({out_open} open)."
+                        if settings.track_outgoing_prs
+                        else " (external PR tracking OFF)."
+                    )
+                ),
+                "target_tab": "repos",
+            },
+            {
+                "id": "triage",
+                "step": 2,
+                "title": "Policy & Triage Gate",
+                "status": "holding" if disc_n > 0 else "ready",
+                "badge": f"{queued_n} queued · {disc_n} held",
+                "why": (
+                    f"{queued_n} PR(s) promoted to queue; {disc_n} PR(s) held by draft/author/external rules."
+                    if (queued_n or disc_n)
+                    else "Evaluates bot/own/external & draft rules per repository."
+                ),
+                "target_tab": "prs",
+            },
+            {
+                "id": "yield",
+                "step": 3,
+                "title": "Spark & Auto-Yield Gate",
+                "status": yield_stage_status,
+                "badge": ay.state.replace("_", " "),
+                "why": ay.reason or "Monitors primary Spark cluster connections & idle cooldown.",
+                "target_tab": "models",
+            },
+            {
+                "id": "prism",
+                "step": 4,
+                "title": "Prism Finder + Verifier",
+                "status": prism_stage_status,
+                "badge": "running" if active_pr is not None else (f"{queued_n} waiting" if queued_n else "standby"),
+                "why": prism_why,
+                "target_tab": "prs",
+            },
+            {
+                "id": "sandbox",
+                "step": 5,
+                "title": "SmolVM Repro Gate",
+                "status": "active"
+                if sb.active_runs > 0
+                else ("ready" if sb.kvm_available else "offline"),
+                "badge": "auto P0/P1" if settings.smolvm_on_blocking else "manual",
+                "why": (
+                    f"WSL2 /dev/kvm ready — {'auto-verifies blocking findings' if settings.smolvm_on_blocking else 'on-demand sandbox checks'}."
+                    if sb.kvm_available
+                    else "WSL2 /dev/kvm unavailable — sandbox checks skipped unless enabled."
+                ),
+                "target_tab": "sandbox",
+            },
+            {
+                "id": "verdict",
+                "step": 6,
+                "title": "Verdict & Upstream Track",
+                "status": verdict_status,
+                "badge": f"{out_attn} ext attn" if out_attn > 0 else f"{counts.get('approved', 0)} ready",
+                "why": verdict_why,
+                "target_tab": "prs",
+            },
+        ]
+
         return ControlOverview(
             settings=settings,
             auto_yield=ay,
@@ -789,12 +1025,13 @@ class ProctorWorker:
             sandbox=sb,
             github_user=gh_user,
             github_orgs=gh_orgs,
-            counts=self.store.counts_by_status(),
+            counts=counts,
             active_pr=active_pr,
             extra={
                 "active_run_metrics": active_metrics,
                 "latest_run": latest_run,
                 "prism_app_configured": prism_app_configured(),
+                "workflow_pipeline": workflow_pipeline,
                 "bento_peers": self.bento.discover_peers() if self.bento is not None else [],
                 "bento_verified_models_count": len(self.bento.verified_models) if self.bento is not None else 0,
             },

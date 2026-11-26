@@ -11,6 +11,20 @@ export type PRStatus =
   | 'error'
   | 'skipped'
 
+export type WorkflowStage =
+  | 'discovered'
+  | 'queued'
+  | 'reviewing'
+  | 'sandbox_verifying'
+  | 'changes_needed'
+  | 'awaiting_upstream'
+  | 'ready_to_land'
+  | 'merged'
+  | 'closed'
+  | 'skipped'
+  | 'error'
+  | string
+
 export type EndpointKind = 'spark' | 'lmstudio' | 'ollama' | 'openai_compat'
 
 export interface ProctorSettings {
@@ -22,6 +36,8 @@ export interface ProctorSettings {
   active_probe_interval_s: number
   posting_mode: PostingMode
   include_forks: boolean
+  track_outgoing_prs: boolean
+  include_closed_outgoing: boolean
   smolvm_on_blocking: boolean
   prism_workspace_dir: string
   wsl_distro: string
@@ -154,6 +170,36 @@ export interface RepoConfig {
   last_polled_at: string
 }
 
+export interface CheckSummaryItem {
+  name: string
+  status: string
+  conclusion: string
+  details_url: string
+}
+
+export interface UpstreamReviewItem {
+  kind: 'review' | 'inline_comment' | 'comment' | string
+  author: string
+  is_bot: boolean
+  state: string
+  body: string
+  path: string
+  line: number | null
+  commit_oid: string
+  submitted_at: string
+  url: string
+}
+
+export interface WorkflowPipelineNode {
+  id: string
+  step: number
+  title: string
+  status: 'active' | 'holding' | 'ready' | 'attention' | 'idle' | 'offline' | string
+  badge: string
+  why: string
+  target_tab: 'prs' | 'repos' | 'models' | 'performance' | 'logs' | 'sandbox'
+}
+
 export interface PRItem {
   id: string
   repo_full_name: string
@@ -161,13 +207,21 @@ export interface PRItem {
   title: string
   author: string
   author_category: 'bot' | 'own' | 'external'
+  is_external_submission: boolean
+  pr_state: 'open' | 'closed' | 'merged' | string
+  review_decision: string
   is_draft: boolean
   head_sha: string
   base_ref: string
   head_ref: string
   url: string
   ci_status: 'success' | 'failure' | 'pending' | 'unknown'
+  checks_summary: CheckSummaryItem[]
+  upstream_reviews: UpstreamReviewItem[]
   status: PRStatus
+  workflow_stage: WorkflowStage
+  stage_reason: string
+  next_action: string
   verdict: string
   blocking_count: number
   advisory_count: number
@@ -262,5 +316,6 @@ export interface ControlOverview {
     active_run_metrics?: ActiveRunMetrics | null
     latest_run?: ReviewRunMetric | null
     prism_app_configured?: boolean
+    workflow_pipeline?: WorkflowPipelineNode[]
   }
 }
