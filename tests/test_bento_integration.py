@@ -15,7 +15,7 @@ def test_pr_proctor_bento_manifest_and_cross_app_events(tmp_path: Path) -> None:
     store = ProctorStore(db_path=tmp_path / "proctor.db")
 
     if BENTO_AVAILABLE:
-        from tanukura_bento import BENTO_PORTS, BentoEventBus, BentoRegistry
+        from tanukura_bento import BENTO_PORTS, BentoEventBus, BentoRegistry, auth_headers
 
         reg = BentoRegistry(registry_path=tmp_path / "registry.json")
         bus = BentoEventBus(db_path=tmp_path / "events.db", registry=reg)
@@ -49,6 +49,7 @@ def test_pr_proctor_bento_manifest_and_cross_app_events(tmp_path: Path) -> None:
                     "matched_count": 2,
                 },
             },
+            headers=auth_headers(),
         )
         assert r1.status_code == 200
         vm = client.get("/api/bento/verified-models").json()["models"]
@@ -67,6 +68,7 @@ def test_pr_proctor_bento_manifest_and_cross_app_events(tmp_path: Path) -> None:
                     "summary": "CLI flags changed",
                 },
             },
+            headers=auth_headers(),
         )
         assert r2.status_code == 200
         inbox = client.get("/api/bento/inbox").json()
