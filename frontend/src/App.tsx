@@ -9,7 +9,6 @@ import {
   Power,
   ScrollText,
   Settings,
-  Shield,
   Sliders,
 } from 'lucide-react'
 import { api } from './api/client'
@@ -97,9 +96,7 @@ export default function App() {
       <header className="sticky top-0 z-30 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-md">
         <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-400 to-violet-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-              <Shield className="w-4 h-4 text-zinc-950" />
-            </div>
+            <img src="/favicon.svg" alt="Tanukura hanko seal" className="w-8 h-8 shrink-0 drop-shadow-md" />
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-bold tracking-tight text-zinc-100">PR Proctor</h1>
