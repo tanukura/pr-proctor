@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **This repository has moved into the [`tanukura/tanukura-tools`](https://github.com/tanukura/tanukura-tools) monorepo** under [`pr-proctor/`](https://github.com/tanukura/tanukura-tools/tree/main/pr-proctor) (MIT licensed). Active development continues there.
+
 <div align="center">
 
 <a href="https://github.com/tanukura">
