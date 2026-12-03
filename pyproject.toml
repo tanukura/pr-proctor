@@ -3,7 +3,7 @@ name = "pr-proctor"
 version = "0.1.0"
 description = "Mission Control for local-LLM GitHub PR reviews (Prism), DGX Spark / local inference Auto-Yield pacing, durable PR backlogs, and SmolVM sandbox verification."
 readme = "README.md"
-license = "AGPL-3.0-only"
+license = "MIT"
 authors = [{ name = "Tanukura" }]
 requires-python = ">=3.12"
 dependencies = [
